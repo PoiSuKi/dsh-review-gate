@@ -19,7 +19,7 @@
  */
 
 import z from '@deepseek-ai/schemastery';
-import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -69,12 +69,42 @@ const STATE_FILE = join(DATA_DIR, 'state.json');
  */
 function saveReport(reviewId, texts) {
 	try {
-		mkdirSync(join(DATA_DIR, 'reports'), { recursive: true });
-		const file = join(DATA_DIR, 'reports', `${String(reviewId).replace(/[^\w.-]+/gu, '_')}.txt`);
+		const dir = join(DATA_DIR, 'reports');
+		mkdirSync(dir, { recursive: true });
+		const file = join(dir, `${String(reviewId).replace(/[^\w.-]+/gu, '_')}.txt`);
 		writeFileSync(file, texts.map((text, index) => `===== reviewer ${index + 1} =====\n${text}`).join('\n\n'), 'utf8');
+		pruneReports(dir);
 		return file;
 	} catch {
 		return undefined;
+	}
+}
+
+/**
+ * 报告原文目录的保留上限。
+ * 每次「解析失败」都写一份全文、手动「立即审查」又会重置 failStreak，
+ * 没有任何清理就会无限长；留最近的 30 份足够复盘。
+ */
+function pruneReports(dir) {
+	try {
+		const rows = [];
+		for (const entry of readdirSync(dir)) {
+			if (!entry.endsWith('.txt')) continue;
+			const full = join(dir, entry);
+			const at = statSync(full, { throwIfNoEntry: false })?.mtimeMs ?? Date.now();
+			rows.push({ full, at });
+		}
+		if (rows.length <= REPORT_KEEP) return;
+		rows.sort((left, right) => right.at - left.at);
+		for (const row of rows.slice(REPORT_KEEP)) {
+			try {
+				unlinkSync(row.full);
+			} catch {
+				// 被占用就跳过，下次再清。
+			}
+		}
+	} catch {
+		// 清理不是关键路径。
 	}
 }
 
@@ -153,6 +183,9 @@ const RECHECK_COOLDOWN_MS = 15 * 1000;
 
 /** 目录/状态保留上限（内存）。 */
 const MAX_GATES = 40;
+
+/** 报告原文最多保留几份（超出按 mtime 删最旧的）。 */
+const REPORT_KEEP = 30;
 const MAX_RECORDS_PER_GATE = 8;
 const MAX_LOG = 60;
 
@@ -371,6 +404,11 @@ function roundErrorText({ verdict, stopReason, reportChars, reportFile, held }) 
 	const saved = reportFile ? `；原文已存到 ${reportFile}` : '';
 	// 中止有两种：用户点了「中止」（之后不再自动派），或超时。两者「接下来会怎样」不同，
 	// 文案必须分开，否则界面说的和闸门做的相反。
+	if (stopReason === 'timeout') {
+		return held
+			? `本轮审查超时（timeout），报告不完整${saved}。这批改动保留，点「立即审查」才会继续。`
+			: `本轮审查超时（timeout），报告不完整${saved}。这批改动保留，下次空闲自动重试。`;
+	}
 	if (stopReason === 'aborted') {
 		return held
 			? `审查员被用户中止（aborted），本轮报告不完整${saved}。这批改动保留，点「立即审查」才会继续。`
@@ -1111,12 +1149,14 @@ function createEngine(ctx) {
 
 	// ------------------------------------------------------------------ 派遣
 
-	const waitForCapacity = async (agent, controller) => {
+	const waitForCapacity = async (agent, controller, need = 1) => {
 		const subagents = service('subagents');
 		if (!subagents?.capacityOf) return true;
 		const deadline = now() + CAPACITY_MAX_WAIT_MS;
 		while (now() < deadline) {
-			if (controller.signal.aborted) return false;
+			// 中止与「等不到空位」是两件事：调用方要按不同原因收尾，
+			// 否则用户点「中止」会被写成「宿主并发已满…下次空闲再试」，与闸门实际行为相反。
+			if (controller.signal.aborted) return 'aborted';
 			let capacity;
 			try {
 				capacity = subagents.capacityOf(agent);
@@ -1127,7 +1167,9 @@ function createEngine(ctx) {
 			const running = Number(capacity?.running ?? 0);
 			// 留一个空位给主 agent 自己派活：不把并发吃满。
 			if (!Number.isFinite(limit) || limit <= 0) return true;
-			if (running < Math.max(1, limit - 1)) return true;
+			// 团队模式要一次占 3 个位：只保证 1 个空位就放行，第 2/3 名会被宿主按容量拒掉，
+			// 然后被记成一次失败、累加 failStreak，最后提示「请换模型」——方向完全错了。
+			if (running + need <= Math.max(1, limit - 1)) return true;
 			await new Promise((resolve) => setTimeout(resolve, CAPACITY_WAIT_MS));
 		}
 		return false;
@@ -1221,6 +1263,18 @@ function createEngine(ctx) {
 				// 拿不到就留空，提示词会写「未知」，不编造路径。
 			}
 		}
+		// cwd 一变，`pathKey()` 的结果就变：首轮之前记的绝对路径键（`dsh work/a.js`）与
+		// cwd 确定后的相对路径键（`a.js`）对不上，同一个文件会在 dirty 里出现两次、
+		// 占掉提示词配额。这里按新 cwd 重建索引并合并重复项。
+		if (gate.dirty.size > 0) {
+			const merged = new Map();
+			for (const file of gate.dirty) {
+				const key = pathKey(gate, file);
+				if (!merged.has(key)) merged.set(key, file);
+			}
+			gate.dirty = new Set(merged.values());
+			gate.dirtyIndex = merged;
+		}
 
 		const route = await resolveRoute(prefs, agent);
 		if (!route) {
@@ -1270,7 +1324,8 @@ function createEngine(ctx) {
 		const activations = [];
 
 		try {
-			const enough = await waitForCapacity(agent, controller);
+			const enough = await waitForCapacity(agent, controller, teamCount);
+			if (enough === 'aborted') throw controller.signal.reason ?? new Error('用户中止');
 			if (!enough) throw new Error('宿主并发已满（不抢占其他 agent 的资源），本轮跳过；主 agent 下次空闲时会再试。');
 
 			for (let index = 0; index < teamCount; index += 1) {
@@ -1336,6 +1391,7 @@ function createEngine(ctx) {
 			}
 			// 复审要核对上一轮：报告里没提到的旧问题不能当成已修 —— 小模型漏条很常见，
 			// 漏一条就等于悄悄放行一条没修的问题。
+			let carried = 0;
 			if (isRecheck && gate.findings.length > 0) {
 				const mentioned = new Set();
 				for (const item of findings) {
@@ -1348,6 +1404,7 @@ function createEngine(ctx) {
 					const prefix = '复审报告未提及该条，按未修处理。';
 					const detail = old.detail?.startsWith(prefix) ? old.detail : `${prefix}${old.detail ?? ''}`.trim();
 					findings.push({ ...old, status: 'unverified', detail });
+					carried += 1;
 				}
 			}
 			const counts = countOpen(findings);
@@ -1376,6 +1433,13 @@ function createEngine(ctx) {
 				pushLog('报告 verdict=fail 但 findings 为空，按不可解析处理（不放行）');
 				verdict = 'unparsed';
 			}
+			// 补录的「未核对」条目会决定 awaiting-fix / blocked，可主 agent 收到的是审查员原文
+			// （可能写着 verdict:pass 且不含这些条目）。两边不一致就会「报告说通过、闸门说没修完」，
+			// 所以这里把结论改回 fail，并把补录条数记进记录供 UI 标注。
+			if (carried > 0 && verdict !== 'unparsed') {
+				if (verdict === 'pass') verdict = 'fail';
+				pushLog(`复审报告里有 ${carried} 条上一轮问题没被点名，按未修处理（已计入阻断判定）`);
+			}
 			if (verdict === 'unparsed') {
 				reportFile = saveReport(reviewId, reports);
 				pushLog(`第 ${round} 轮报告无法解析成结论（原文 ${reports.map((report) => report.length).join('/')} 字符）${reportFile ? `，已存到 ${reportFile}` : ''}，已阻止放行`);
@@ -1394,6 +1458,7 @@ function createEngine(ctx) {
 				counts,
 				verdict,
 				findings,
+				carried,
 				// 保留真实原因（aborted / max-tokens / refusal …），否则记录里连线索都不剩。
 				stopReason: verdict === 'unparsed' && stopReason === 'completed' ? 'error' : stopReason,
 				error: roundErrorText({
@@ -1426,6 +1491,11 @@ function createEngine(ctx) {
 				pushLog(message);
 				return;
 			}
+			// 我们自己 abort（用户点中止 / 20 分钟超时）时，reason 里带着真实原因；
+			// 旧代码一律记 stopReason:'error'，于是「用户中止」「审查超时」都被显示成
+			// 「失败（error）」，roundErrorText 里那两段文案永远走不到。这里按 reason 还原。
+			const reasonText = String(controller.signal.reason?.message ?? message);
+			const failedReason = /超时/u.test(reasonText) ? 'timeout' : controller.signal.aborted ? 'aborted' : 'error';
 			finalizeRound(gate, {
 				id: reviewId,
 				round,
@@ -1436,8 +1506,10 @@ function createEngine(ctx) {
 				counts: { P0: 0, P1: 0, P2: 0 },
 				verdict: 'unknown',
 				findings: [],
-				stopReason: 'error',
-				error: message,
+				stopReason: failedReason,
+				error: failedReason === 'error'
+					? message
+					: roundErrorText({ verdict: 'unknown', stopReason: failedReason, reportChars: [], held: gate.holdUntilManual === true }),
 				durationMs: now() - startedAt,
 				reports: [],
 				at: startedAt,
@@ -1608,7 +1680,23 @@ function createEngine(ctx) {
 		// 只有手动「立即审查」才会清掉这个标记。
 		if (gate.holdUntilManual) return;
 		if (gate.phase === 'idle' || gate.phase === 'passed' || gate.phase === 'failed') {
-			if (gate.dirty.size === 0) return;
+			if (gate.dirty.size === 0) {
+				// 工具事件只覆盖 write/edit/apply_patch 这类带路径的调用；主 agent 用
+				// `win_bash` / `sed -i` / `git apply` / 代码生成器改文件时插件看不到路径。
+				// 上一轮（passed / failed）留过 scope 快照，这里按 mtime+size 再问一次磁盘。
+				if (gate.phase === 'idle' || gate.scopeStat.size === 0) {
+					if (!gate.shellHintNotified) {
+						gate.shellHintNotified = true;
+						pushLog('没有记录到工具层面的写文件调用；shell / 外部工具的改写目前不在首轮检测范围，可在设置页手动「立即审查」');
+					}
+					return;
+				}
+				const touched = changedSinceScope(gate);
+				const kept = prefs.reviewScope === 'all' ? touched : touched.filter((file) => isCodeFile(file));
+				for (const file of kept) addDirty(gate, file);
+				if (kept.length === 0) return;
+				pushLog(`检测到 ${kept.length} 个文件在磁盘上被改动（shell / 外部工具），开始新一轮审查`);
+			}
 			// 模型持续不吐 JSON / 持续超时：不能每轮空闲都再烧一次（单轮最长 20 分钟，团队模式 ×3）。
 			// 停手并让人看见原因，手动「立即审查」会重置计数。
 			if ((gate.failStreak ?? 0) >= 3) {
@@ -1694,6 +1782,8 @@ function createEngine(ctx) {
 						file: item.file,
 						line: item.line,
 						title: item.title,
+						// detail 截断保留：用户要能看到「为什么错」，但整段 2000 字符会让轮询载荷失控。
+						detail: typeof item.detail === 'string' ? item.detail.slice(0, 300) : undefined,
 					})),
 					// 插件重载后 record.reports 会被清空（serializeGate 只留字符数），
 					// 这时再输出 reportChars 会让 UI 显示「查看原文」却点不出内容。
@@ -1781,6 +1871,9 @@ function createEngine(ctx) {
 				triggerScope: prefs.triggerScope,
 				reviewScope: prefs.reviewScope,
 			},
+			// POST 也必须回 defaults：前端 setSettings(data) 会整份替换，
+			// 少了这个字段「填入默认提示词」按钮拿到的就是空串，编辑框被清空。
+			defaults: { ...DEFAULTS },
 			catalog: await loadCatalog(),
 		});
 	};

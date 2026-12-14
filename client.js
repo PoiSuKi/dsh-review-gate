@@ -233,6 +233,10 @@ window.__ModuleLoader__.load({
 						h('span', {}, `${item.title || item.detail || msg(t, 'noTitle', '(无标题)')}`),
 						item.file ? h('span', { style: { opacity: 0.66 } }, ` · ${item.file}${item.line ? `:${item.line}` : ''}`) : null,
 						item.status === 'fixed' ? h('span', { style: { opacity: 0.66 } }, ` · ${msg(t, 'fixedMark', '已修复')}`) : null,
+						// detail 是「为什么会错、什么输入下会错」，比 title 更有用；以前从来没渲染过。
+						item.detail && item.detail !== item.title
+							? h('div', { style: { opacity: 0.78, marginTop: 1 } }, item.detail)
+							: null,
 						item.suggestion ? h('div', { style: { opacity: 0.7 } }, `${msg(t, 'suggestion', '建议')}：${item.suggestion}`) : null,
 					),
 				),
@@ -393,6 +397,7 @@ window.__ModuleLoader__.load({
 			const tx = t ?? ((key) => key);
 			const gates = Array.isArray(data?.gates) ? data.gates : [];
 			const closeRef = React.useRef(null);
+			const boxRef = React.useRef(null);
 			// 关闭回调走 ref：`onClose` 每次渲染都是新闭包，写进依赖会让 effect 每轮重跑，
 			// 而轮询 1.5 秒就重渲染一次 —— 焦点会被反复抢回「关闭」按钮，键盘用户没法操作。
 			const onCloseRef = React.useRef(onClose);
@@ -400,10 +405,30 @@ window.__ModuleLoader__.load({
 			// 键盘可关闭：浮层盖住整个视口后，只有 Esc / 关闭按钮两条出路，
 			// 否则键盘用户会被困在里面（遮罩点击对键盘不可达）。
 			React.useEffect(() => {
+				// 记下打开前的焦点元素：关闭后要还回去，否则键盘用户回到页面最顶上。
+				const opener = typeof document !== 'undefined' ? document.activeElement : null;
 				const onKey = (event) => {
-					if (event.key !== 'Escape') return;
-					event.stopPropagation();
-					onCloseRef.current?.();
+					if (event.key === 'Escape') {
+						event.stopPropagation();
+						onCloseRef.current?.();
+						return;
+					}
+					// 焦点陷阱：Tab 只应在浮层内部循环，不能跑到被遮罩的页面上。
+					if (event.key !== 'Tab') return;
+					const root = boxRef.current;
+					if (!root) return;
+					const items = [...root.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')]
+						.filter((node) => !node.disabled);
+					if (items.length === 0) return;
+					const first = items[0];
+					const last = items[items.length - 1];
+					if (event.shiftKey && document.activeElement === first) {
+						event.preventDefault();
+						last.focus?.();
+					} else if (!event.shiftKey && document.activeElement === last) {
+						event.preventDefault();
+						first.focus?.();
+					}
 				};
 				if (typeof window !== 'undefined') window.addEventListener('keydown', onKey, true);
 				try {
@@ -413,6 +438,11 @@ window.__ModuleLoader__.load({
 				}
 				return () => {
 					if (typeof window !== 'undefined') window.removeEventListener('keydown', onKey, true);
+					try {
+						opener?.focus?.();
+					} catch {
+						// 原元素已被卸载就忽略。
+					}
 				};
 			}, []);
 			const node = h(
@@ -439,6 +469,7 @@ window.__ModuleLoader__.load({
 						role: 'dialog',
 						'aria-modal': 'true',
 						'aria-label': tx('title'),
+						ref: boxRef,
 						style: {
 							width: 'min(720px, 92vw)',
 							maxHeight: '78vh',
@@ -455,7 +486,7 @@ window.__ModuleLoader__.load({
 						{ style: { ...row, marginBottom: 12 } },
 						h('strong', { style: { fontSize: 14 } }, tx('title')),
 						h('span', { style: { ...muted, flex: 1 } }, `${tx('sessionTag')} ${String(sessionId ?? '').slice(0, 12)}…`),
-						h('button', { ref: closeRef, style: buttonStyle, onClick: onClose }, tx('close')),
+						h('button', { ref: closeRef, type: 'button', style: buttonStyle, onClick: onClose }, tx('close')),
 					),
 					notice
 						? h('div', { style: { fontSize: 12, color: '#c0392b', marginBottom: 8 } }, notice)
@@ -467,7 +498,7 @@ window.__ModuleLoader__.load({
 					h(
 						'div',
 						{ style: { ...row, marginTop: 8 } },
-						h('button', { style: buttonStyle, onClick: () => onRun?.(sessionId, false) }, tx('run')),
+						h('button', { type: 'button', style: buttonStyle, onClick: () => onRun?.(sessionId, false) }, tx('run')),
 						h('button', { style: buttonStyle, onClick: () => onRun?.(sessionId, true) }, `${tx('reset')}（${tx('clearHistory')}）`),
 					),
 				),
@@ -652,7 +683,8 @@ window.__ModuleLoader__.load({
 				setNotice('');
 				try {
 					const data = await postJson('/api/review-gate/settings', { patch });
-					setSettings(data);
+					// 服务端已回 defaults；这里再兜一层：任何版本少字段都不该把「填入默认提示词」变空。
+					setSettings((prev) => ({ ...prev, ...data, defaults: data?.defaults ?? prev?.defaults }));
 					if (patch.prompt !== undefined) setDraft(data?.values?.prompt ?? '');
 					setNotice(note ?? msg(tx, 'saved', '已保存'));
 					// 返回给调用方：服务端会把 maxRounds 之类钳到合法区间，
@@ -765,7 +797,7 @@ window.__ModuleLoader__.load({
 								value: values.reviewScope ?? 'code',
 								disabled: busy,
 								onChange: (event) => {
-									void save({ reviewScope: event.target.value }, '审查范围已保存');
+									void save({ reviewScope: event.target.value }, msg(tx, 'savedReviewScope', '审查范围已保存'));
 								},
 							},
 							h('option', { key: 'code', value: 'code' }, msg(tx, 'reviewCode', '只审代码（推荐，默认）')),
@@ -836,10 +868,10 @@ window.__ModuleLoader__.load({
 								value: values.reasoningEffort ?? '',
 								disabled: busy || efforts.length === 0,
 								onChange: (event) => {
-									void save({ reasoningEffort: event.target.value }, '推理等级已保存');
+									void save({ reasoningEffort: event.target.value }, msg(tx, 'savedEffort', '推理等级已保存'));
 								},
 							},
-							[h('option', { key: '', value: '' }, efforts.length > 0 ? `模型默认${effortNote ? `（${effortNote}）` : ''}` : msg(tx, 'noEffort', '该模型没有可调等级'))].concat(
+							[h('option', { key: '', value: '' }, efforts.length > 0 ? `${msg(tx, 'modelDefault', '模型默认')}${effortNote ? `（${effortNote}）` : ''}` : msg(tx, 'noEffort', '该模型没有可调等级'))].concat(
 								efforts.map((item) => h('option', { key: item.id, value: item.id }, item.name ?? item.id)),
 							),
 						),
@@ -878,7 +910,7 @@ window.__ModuleLoader__.load({
 								severity,
 							),
 						),
-						h('span', { style: muted }, '选中的等级只要还有一条没修完，就不放行'),
+						h('span', { style: muted }, msg(tx, 'blockOnExplain', '选中的等级只要还有一条没修完，就不放行')),
 					),
 					h(
 						'div',
@@ -899,7 +931,7 @@ window.__ModuleLoader__.load({
 								if (saved && saved.values) setRoundsDraft(String(saved.values.maxRounds ?? 3));
 							},
 						}),
-						h('span', { style: muted }, '轮（1–6）。到上限仍有阻断问题就标记「已阻塞」并停止自动复审'),
+						h('span', { style: muted }, msg(tx, 'roundsExplain', '轮（1–6）。到上限仍有阻断问题就标记「已阻塞」并停止自动复审')),
 					),
 				),
 
@@ -1138,6 +1170,11 @@ window.__ModuleLoader__.load({
 			savePrompt: 'Save prompt',
 			restoredDefault: 'Default prompt restored',
 			savedPrompt: 'Prompt saved',
+			savedReviewScope: 'Review scope saved',
+			savedEffort: 'Reasoning effort saved',
+			modelDefault: 'Model default',
+			blockOnExplain: 'Nothing is released while any selected severity still has an open finding',
+			roundsExplain: 'rounds (1–6). At the limit with blocking findings left, the gate is marked blocked and stops auto re-review',
 			'phase.idle': 'Idle',
 			'phase.reviewing': 'Reviewing',
 			'phase.awaiting-fix': 'Awaiting fixes',

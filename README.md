@@ -212,7 +212,24 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.16（当前交付版）
+### 0.1.17（当前交付版）
+
+第 9 轮复审（只读审查，P0 0 / P1 0 / P2 12）之后的修复：
+
+- **P2：并发等待期间的中止被误报成「宿主并发已满」**：`waitForCapacity` 在 `signal.aborted` 时返回 `false`，调用方不分原因一律抛「并发已满…下次空闲会再试」，而用户点「中止」已经把 `holdUntilManual` 置真——文案与行为相反。改为返回 `'aborted'`，调用方据此抛真实原因。
+- **P2：我们自己发起的 abort/超时绕过中止文案**：用户中止或 20 分钟超时后直接 `throw signal.reason`，记录固定写成 `stopReason:'error'`，`roundErrorText` 里「用户中止 / 审查超时」两段永远走不到。现在按 `signal.reason` 还原 `aborted` / `timeout`，并补 `timeout` 文案。
+- **P2：团队模式只预留 1 个并发位却要派 3 名**：第 2/3 名被宿主按容量拒掉 → 记成失败 → `failStreak` 累加 → 提示「请换模型」，方向全错。`waitForCapacity(agent, controller, need)` 现在按 `running + need <= limit - 1` 判断。
+- **P2：`passed` / `failed` 阶段只用工具事件发现改动**：主 agent 用 `win_bash` / `sed -i` / 生成器改代码时插件看不到路径。这两个阶段在 `dirty` 为空时也会用 mtime+size 快照再问一次磁盘；`idle`（还没有快照）则在日志里说明「shell 改写不在首轮检测范围」。
+- **P2：复审补录的「未核对」条目不回传、且与 verdict 不一致**：补录发生后把 `verdict` 重算为 `fail`、记录 `carried` 条数并写日志，避免「报告说 pass、闸门说没修完」。
+- **P2：保存任意设置后「填入默认提示词」清空编辑框**：`POST /settings` 响应补 `defaults`，前端 `setSettings` 再兜一层合并。
+- **P2：`dirtyIndex` 的键在 `gate.cwd` 确定前后不一致**：cwd 赋值后按新 cwd 重建索引并合并重复项，同一文件不再占两份提示词配额。
+- **P2：报告原文目录无上限**：`reports/` 保留最近 30 份，超出按 mtime 删除。
+- **P2：问题列表不展示「现象与触发路径」**：`Findings` 渲染 `detail`；历史轮次投影补 `detail`（截断 300 字符）。
+- **P2：设置页剩余文案未走 i18n**：又接了 6 处（审查范围/推理等级保存提示、模型默认、阻断说明、轮数说明），英文词典同步。长段说明仍是中文（内容而非控件标签）。
+- **P2：浮层缺焦点陷阱**：`Tab` 在浮层内首尾循环，关闭后焦点还给打开它的按钮，按钮补 `type:'button'`。
+- **P2：推送脚本三处**：blob 按可执行位写 `100755`/`100644`；提交信息支持 `COMMIT_MSG`；更新分支前校验远端 head 未前进，不再强推。
+
+### 0.1.16
 
 - **P2：派遣中途失败时不再留悬空 Promise**：0.1.15 加的 `controller.abort(error)` 让「已派出但没走到 `Promise.all`」的 `activation.result` 变成无人接手——一旦它以中止错误 reject，就是进程级 `unhandledRejection`。补一行 `void Promise.allSettled(activations.map((a) => Promise.resolve(a.result)))` 接手。
 - **P2：只送审前 40 个时不清 `fromSubagent`**：一次写了 45 个文件时本轮只送 40 个，剩下 10 个还挂在 `dirty` 里；旧代码无条件清标记，于是 `triggerScope=subagent` 下这 10 个要等下一次子 agent 写文件才会被审。改成 `gate.fromSubagent = gate.dirty.size === 0 ? false : gate.fromSubagent`——**标记只在待审清单真的清空时清**。
