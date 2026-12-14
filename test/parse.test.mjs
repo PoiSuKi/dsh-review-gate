@@ -113,6 +113,7 @@ function slice(source, name) {
 const names = [
 	'sliceBalancedObject',
 	'looksLikeReport',
+	'repairBareValues',
 	'roundErrorText',
 	'extractJsonBlock',
 	'parseBlockOn',
@@ -203,6 +204,27 @@ test('extractJsonBlock 认裸 JSON，拒数组与半截对象', () => {
 	assert.equal(extractJsonBlock(`${FENCE}json\n[{"id":"P1-1"}]\n${FENCE}`), undefined);
 	assert.equal(extractJsonBlock(`${FENCE}json\n{"verdict":"fail","findings":[{"id":}]}\n${FENCE}`), undefined);
 	assert.equal(extractJsonBlock('看起来没问题。'), undefined);
+});
+
+test('extractJsonBlock 能修好「值没加引号」的报告', () => {
+	// 真机样本（0.1.26 那轮的 reports/rg-1-ghtje.txt）长这样：detail 的值没加引号，
+	// 直接以 `for (const row of …` 开头，后面接一整句中文。JSON.parse 必然失败，
+	// 但报告本身是有结论的 —— 判成「无法解析」等于把可用的清单丢进垃圾箱。
+	const broken = [
+		`${FENCE}json`,
+		'{"reviewId":"rg-1","round":1,"verdict":"fail","counts":{"P0":0,"P1":1,"P2":1},"findings":[',
+		'{"id":"P1-1","severity":"P1","file":"a.js","line":3,"title":"t1","detail":for (const row of rows) 都会覆盖；,"suggestion":"改循环","status":"open"},',
+		'{"id":"P2-1","severity":"P2","file":"b.js","line":9,"title":"t2","detail":"正常字符串","suggestion":"无","status":"open"}]}',
+		FENCE,
+	].join('\n');
+	const parsed = extractJsonBlock(broken);
+	assert.equal(parsed?.verdict, 'fail');
+	assert.equal(parsed?.findings.length, 2);
+	assert.match(parsed.findings[0].detail, /for \(const row of rows\)/u);
+	assert.equal(parsed.findings[1].detail, '正常字符串');
+	// 合法 JSON 不能被修补逻辑改坏
+	const clean = `${FENCE}json\n{"verdict":"pass","findings":[{"id":"P2-1","severity":"P2","title":"t","detail":"含 \\" 引号"}]}\n${FENCE}`;
+	assert.equal(extractJsonBlock(clean)?.findings[0].detail, '含 " 引号');
 });
 
 test('parseBlockOn：没设置过也要有默认阻断等级', () => {

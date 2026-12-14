@@ -460,6 +460,57 @@ function roundErrorText({ verdict, stopReason, reportChars, reportFile, held }) 
  * 配平解析，第一个通过 `looksLikeReport` 的对象就是结论。从后往前保证拿到的是本轮结论，
  * 而不是复审提示里回显的旧清单；配平解析能容忍字符串里的花括号与嵌套片段。
  */
+/**
+ * 修补「值没加引号」这类非法 JSON。
+ *
+ * 真机样本（`reports/rg-1-ghtje.txt`）里审查员写了
+ * `"detail":for (const row of plugin.versions ?? []) …`，键后面直接跟裸文本，
+ * 后面还夹着 `??`、`。` 和一整句中文。`JSON.parse` 必然失败，而报告本身是有结论的
+ * —— 判成「无法解析」等于把一份可用的 P1/P2 清单丢进垃圾箱。
+ *
+ * 只修三类最常出问题的字段（`detail` / `suggestion` / `title`）：把「键后面不是合法
+ * JSON 值起点」的那种值，一路吃到下一个 `,"` 或 `}` 之前，再补上引号。合法值原样跳过，
+ * 所以对正常报告是无副作用的（只多一次字符串扫描）。
+ */
+function repairBareValues(text) {
+	if (typeof text !== 'string') return text;
+	const keys = ['"detail":', '"suggestion":', '"title":'];
+	let out = '';
+	let cursor = 0;
+	for (;;) {
+		let best;
+		for (const key of keys) {
+			const at = text.indexOf(key, cursor);
+			if (at >= 0 && (best === undefined || at < best.at)) best = { key, at };
+		}
+		if (best === undefined) {
+			out += text.slice(cursor);
+			return out;
+		}
+		const valueAt = best.at + best.key.length;
+		out += text.slice(cursor, valueAt);
+		const head = text[valueAt] ?? '';
+		// `t` / `f` / `n` 必须整词比对：真机样本里裸值就是 `for (const row of …` 开头的，
+		// 只比首字母会把它当成 `false` 放过去，修补等于没做。
+		const literal = text.startsWith('true', valueAt) || text.startsWith('false', valueAt) || text.startsWith('null', valueAt);
+		const legal = head === '"' || head === '{' || head === '[' || head === '-' || (head >= '0' && head <= '9') || literal;
+		if (legal) {
+			out += head;
+			cursor = valueAt + 1;
+			continue;
+		}
+		let end = valueAt;
+		while (end < text.length) {
+			if (text[end] === '}') break;
+			if (text[end] === ',' && text[end + 1] === '"') break;
+			end += 1;
+		}
+		const raw = text.slice(valueAt, end).trim();
+		out += `"${raw.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('\n', '\\n').replaceAll('\r', '')}"`;
+		cursor = end;
+	}
+}
+
 function extractJsonBlock(text) {
 	if (typeof text !== 'string') return undefined;
 	const fences = [];
@@ -476,10 +527,23 @@ function extractJsonBlock(text) {
 		}
 		return undefined;
 	};
+	// 围栏候选只有几十个，可以额外跑一次「修补裸值」再解析；暴力回溯那几千个起点不做，
+	// 否则每轮都多出几千次全文扫描。
+	const tryStartRepaired = (start) => {
+		const candidate = sliceBalancedObject(text, start);
+		if (!candidate || !candidate.includes('"findings"')) return undefined;
+		try {
+			const parsed = JSON.parse(repairBareValues(candidate));
+			if (looksLikeReport(parsed)) return parsed;
+		} catch {
+			// 修补后仍然不是合法 JSON：报告本身残缺，交给上层按「无法解析」处理。
+		}
+		return undefined;
+	};
 	// 先试围栏正文起点（从后往前）：结论块通常就贴在最后一个 json 围栏后面，
 	// 这条路径与正文长度无关，不会因为报告里有几百个代码片段就先撞上数量上限。
 	for (const start of [...fences].sort((a, b) => b - a)) {
-		const parsed = tryStart(start);
+		const parsed = tryStart(start) ?? tryStartRepaired(start);
 		if (parsed) return parsed;
 	}
 	// 再退到「任意左花括号起点」暴力回溯。上限从 600 提到 5000：一份 120 条 findings 的报告
