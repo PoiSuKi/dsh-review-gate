@@ -175,19 +175,44 @@ window.__ModuleLoader__.load({
 		 * 分钟级，但恢复可见的瞬间会把攒下的 tick 全放出来；用户切走去看别的窗口时
 		 * 也没必要每 1.5 秒问一次宿主（第 22 轮 P2-4）。
 		 */
+		/** 轮询内容的指纹：gates / prefs / log 三者都算，serverTime 不算。 */
+		function fingerprint(data) {
+			try {
+				return JSON.stringify([data?.gates ?? null, data?.prefs ?? null, data?.log ?? null]);
+			} catch {
+				return `${Date.now()}-${Math.random()}`;
+			}
+		}
+
 		/** 两次轮询结果是否等价（忽略每次都变的 serverTime）。 */
 		function sameGates(prev, next) {
 			if (!prev || !next) return prev === next;
 			try {
+				// 日志必须一起比：服务端有几条「只写日志、不动 gates/prefs」的路径（派遣跳过、复审冷却、
+				// 没解析到写文件调用、已登记中止），只比 gates/prefs 会让设置页的事件日志停在上一次状态变化时（第 27 轮 P2-1）。
 				return JSON.stringify(prev.gates ?? null) === JSON.stringify(next.gates ?? null)
-					&& JSON.stringify(prev.prefs ?? null) === JSON.stringify(next.prefs ?? null);
+					&& JSON.stringify(prev.prefs ?? null) === JSON.stringify(next.prefs ?? null)
+					&& JSON.stringify(prev.log ?? null) === JSON.stringify(next.log ?? null);
 			} catch {
 				return false;
 			}
 		}
 
+		/**
+		 * 「重开闸门」= 清空当前问题清单（历史轮次保留）。卡片与浮层底部是两个按钮、同一个动作，
+		 * 之前只有卡片带二次确认，浮层那个和「立即审查」并排，误点就把待修改清单清了（第 27 轮 P2-5）。
+		 */
+		function confirmReset(tx, counts) {
+			const total = ['P0', 'P1', 'P2'].reduce((sum, key) => sum + Number(counts?.[key] ?? 0), 0);
+			if (total === 0) return true;
+			if (typeof window === 'undefined' || typeof window.confirm !== 'function') return true;
+			return window.confirm(msg(tx, 'resetConfirm', '重开将清空当前问题清单，历史轮次保留。继续？'));
+		}
+
 		function usePoll(load, ms) {
-			const [state, setState] = React.useState({ data: null, error: '' });
+			// serial：上一次成功拉取内容的指纹（只算 gates/prefs/log，不含每次都变的 serverTime）；
+			// at：指纹首次确认的时间，用来让「刷新于」在数据不变时也能每 15 秒前进一格（第 27 轮 P2-1/P2-2）。
+			const [state, setState] = React.useState({ data: null, error: '', serial: '', at: 0 });
 			const run = React.useRef(load);
 			run.current = load;
 			React.useEffect(() => {
@@ -211,9 +236,21 @@ window.__ModuleLoader__.load({
 						// 数据没变就别 setState：服务端每次都会带新的 serverTime，直接 `{ data }`
 						// 会让整棵树（含所有折叠的历史轮次）每 2 秒重协调一次，用户在提示词框里
 						// 打字能感觉到周期性卡顿（第 26 轮 P2-2）。比字符串化的成本远低于协调。
-						if (alive) setState((prev) => (prev.error === '' && sameGates(prev.data, data) ? prev : { data, error: '' }));
+						if (!alive) return;
+						// 只序列化新到的一份：以前 prev 也要序列化一次，极限载荷（20 个闸门 × 120 条问题 + 8 轮历史）
+						// 下每 2 秒在主线程上白跑两遍（第 27 轮 P2-2）。
+						const serial = fingerprint(data);
+						setState((prev) => {
+							if (prev.error === '' && prev.serial === serial) {
+								// 内容没变：仍然每 15 秒推进一次时间戳，否则「刷新于」会僵在第一次成功的时间，
+								// 用户看不出轮询还活着（第 27 轮 P2-1）。
+								if (Date.now() - prev.at < 15000) return prev;
+								return { ...prev, at: Date.now() };
+							}
+							return { data, error: '', serial, at: Date.now() };
+						});
 					} catch (error) {
-						if (alive) setState((prev) => ({ data: prev.data, error: error?.message ?? String(error) }));
+						if (alive) setState((prev) => ({ ...prev, error: error?.message ?? String(error) }));
 					} finally {
 						busy = false;
 					}
@@ -424,11 +461,7 @@ window.__ModuleLoader__.load({
 						{
 							style: buttonStyle,
 							onClick: () => {
-								// 「重开闸门」会清空当前问题清单，卡片上只有一个词看不出来
-								// （浮层底部一直写着「清空历史问题」，两处文案以前不一致，第 23 轮 P2-9）。
-								const total = ['P0', 'P1', 'P2'].reduce((sum, key) => sum + Number(gate?.counts?.[key] ?? 0), 0);
-								if (total > 0 && typeof window !== 'undefined' && typeof window.confirm === 'function'
-									&& !window.confirm(msg(tx, 'resetConfirm', '重开将清空当前问题清单，历史轮次保留。继续？'))) return;
+								if (!confirmReset(tx, gate?.counts)) return;
 								onRun?.(gate?.rootSessionId, true);
 							},
 							disabled: running || Boolean(gate?.inflight),
@@ -489,7 +522,8 @@ window.__ModuleLoader__.load({
 							.map((record, index) =>
 								h(
 									'div',
-									{ key: `${record.id}-${index}`, style: { marginTop: 8, borderTop: '1px dashed rgba(127,127,127,.25)', paddingTop: 8 } },
+									// key 里带 index 会让每来一条新记录就把整列重挂载：展开的历史收起、已取的原文丢失（第 27 轮 P2-7）。
+									{ key: record.id ?? `${record.round}-${index}`, style: { marginTop: 8, borderTop: '1px dashed rgba(127,127,127,.25)', paddingTop: 8 } },
 									h(
 										'div',
 										{ style: row },
@@ -499,7 +533,7 @@ window.__ModuleLoader__.load({
 										h(
 											'span',
 											{ style: { fontSize: 11, opacity: 0.85 } },
-											`${record.error ? `${tx('failedTag')}（${stopLabel(tx, record.stopReason)}）` : verdictLabel(tx, record.verdict)} · ${Math.round((record.durationMs ?? 0) / 1000)}s`,
+											`${record.error ? `${tx('failedTag')}（${stopLabel(tx, record.stopReason)}）` : verdictLabel(tx, record.verdict)}${record.nonBlockingOnly ? ` · ${tx('nonBlockingOnlyTag')}` : ''}${record.carried ? ` · ${tx('carriedTag')}` : ''} · ${Math.round((record.durationMs ?? 0) / 1000)}s`,
 										),
 									),
 									record.error ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, record.error) : null,
@@ -516,6 +550,8 @@ window.__ModuleLoader__.load({
 		function GateModal({ sessionId, data, error, notice, running, onClose, onRun, onAbort, t }) {
 			const tx = t ?? ((key) => key);
 			const gates = Array.isArray(data?.gates) ? data.gates : [];
+			// 浮层底部那个「重开闸门」也要二次确认，确认依据是本会话当前的问题计数。
+			const currentCounts = (gates.find((item) => item.rootSessionId === sessionId) ?? gates[0])?.counts;
 			const closeRef = React.useRef(null);
 			const boxRef = React.useRef(null);
 			// 关闭回调走 ref：`onClose` 每次渲染都是新闭包，写进依赖会让 effect 每轮重跑，
@@ -639,7 +675,7 @@ window.__ModuleLoader__.load({
 						'div',
 						{ style: { ...row, marginTop: 8 } },
 						h('button', { type: 'button', style: buttonStyle, disabled: running, onClick: () => onRun?.(sessionId, false) }, tx('run')),
-						h('button', { type: 'button', style: buttonStyle, disabled: running, onClick: () => onRun?.(sessionId, true) }, `${tx('reset')}（${tx('clearHistory')}）`),
+						h('button', { type: 'button', style: buttonStyle, disabled: running, onClick: () => { if (confirmReset(tx, currentCounts)) onRun?.(sessionId, true); } }, `${tx('reset')}（${tx('clearHistory')}）`),
 					),
 				),
 			);
@@ -840,7 +876,8 @@ window.__ModuleLoader__.load({
 					const data = await postJson('/api/review-gate/settings', { patch });
 					// 服务端已回 defaults；这里再兜一层：任何版本少字段都不该把「填入默认提示词」变空。
 					setSettings((prev) => ({ ...prev, ...data, defaults: data?.defaults ?? prev?.defaults }));
-					if (patch.prompt !== undefined) setDraft(data?.values?.prompt ?? '');
+					// 只在草稿仍等于刚提交的文本时回写：POST 往返期间用户继续敲的字不能被服务端回声覆盖（第 27 轮 P2-3）。
+					if (patch.prompt !== undefined) setDraft((cur) => (cur === patch.prompt ? (data?.values?.prompt ?? '') : cur));
 					setNotice(note ?? msg(tx, 'saved', '已保存'));
 					// 返回给调用方：服务端会把 maxRounds 之类钳到合法区间，
 					// 输入框要能用返回值回写，否则界面显示 10、实际生效 6。
@@ -1063,7 +1100,7 @@ window.__ModuleLoader__.load({
 									void save({ reasoningEffort: event.target.value }, msg(tx, 'savedEffort', '推理等级已保存'));
 								},
 							},
-							[h('option', { key: '', value: '' }, efforts.length > 0 ? `${msg(tx, 'modelDefault', '模型默认')}${effortNote ? `（${effortName(effortNote)}）` : ''}` : msg(tx, 'noEffort', '该模型没有可调等级'))].concat(
+							[h('option', { key: '', value: '' }, efforts.length > 0 ? `${msg(tx, 'modelDefault', '模型默认')}${effortNote ? `（${effortName(effortNote)}）` : ''}` : (!values.provider || !values.model ? msg(tx, 'effortFollowSession', '跟随本会话模型的默认等级') : msg(tx, 'noEffort', '该模型没有可调等级')))].concat(
 								efforts.map((item) => h('option', { key: item.id, value: item.id }, effortText(item))),
 							),
 						),
@@ -1129,7 +1166,10 @@ window.__ModuleLoader__.load({
 							disabled: busy,
 							onChange: (event) => setRoundsDraft(event.target.value),
 							onBlur: async () => {
-								const saved = await save({ maxRounds: Number(roundsDraft) || 3 }, msg(tx, 'savedRounds', '复审轮数已保存'));
+								// 点进点出也会触发 onBlur：值没变就不该写设置、弹提示、闪一次 busy（第 27 轮 P2-4）。
+								const nextRounds = Math.min(6, Math.max(1, Number(roundsDraft) || 3));
+								if (nextRounds === Number(values.maxRounds ?? 3)) { setRoundsDraft(String(nextRounds)); return; }
+								const saved = await save({ maxRounds: nextRounds }, msg(tx, 'savedRounds', '复审轮数已保存'));
 								// 服务端钳制后的值回写输入框，避免「显示 10、实际 6」。
 								if (saved && saved.values) setRoundsDraft(String(saved.values.maxRounds ?? 3));
 							},
@@ -1192,7 +1232,7 @@ window.__ModuleLoader__.load({
 						'div',
 						{ style: row },
 						h('span', { style: { fontWeight: 600, flex: 1 } }, tx('cardProgress')),
-						h('span', { style: muted }, `${tx('refreshEvery')} · ${fmtTime(progress.data?.serverTime)}`),
+						h('span', { style: muted }, `${tx('refreshEvery')} · ${fmtTime(progress.at || progress.data?.serverTime)}`),
 					),
 					progress.error && !progress.data ? h('div', { role: 'alert', 'aria-live': 'polite', style: { fontSize: 12, color: '#c0392b' } }, `${tx('readFailed')}${progress.error}`) : null,
 					// 与浮层同一套三态：没数据不说「没有记录」，有旧数据要说旧（第 23 轮 P2-2）。
@@ -1354,6 +1394,7 @@ window.__ModuleLoader__.load({
 			'savedEffort': '推理等级已保存',
 			'modelDefault': '模型默认',
 			'noEffort': '该模型没有可调等级',
+			effortFollowSession: '跟随本会话模型的默认等级',
 			'blockOn': '阻断等级',
 			'savedRules': '闸门规则已保存',
 			'blockOnExplain': '选中的等级只要还有一条没修完，就不放行',
@@ -1466,6 +1507,7 @@ window.__ModuleLoader__.load({
 			autoFollow: '(auto: follow this session model)',
 			followSessionOpt: '(follow this session model)',
 			pickProviderFirst: '(pick a provider first)',
+			effortFollowSession: 'follow this session model default level',
 			noEffort: 'no adjustable effort for this model',
 			savedModel: 'Model saved',
 			promptCard: 'Review prompt',
