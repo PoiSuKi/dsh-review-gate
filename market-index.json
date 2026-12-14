@@ -28,11 +28,11 @@
       "versions": [
         {
           "version": "0.1.19",
-          "publishTimestamp": "2026-12-14T09:56:22.657Z",
+          "publishTimestamp": "2026-12-14T09:58:39.026Z",
           "source": {
             "type": "git",
             "url": "https://github.com/PoiSuKi/dsh-review-gate",
-            "commit": "9f10b7ecde212cb8fd9f69d1bed6b24db77a7f20"
+            "commit": "0b237507165d96cbcc6fd527b2735c3cb1ab2083"
           },
           "engines": {
             "dsh": ">=0.1.0"
