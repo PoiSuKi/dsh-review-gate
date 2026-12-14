@@ -487,7 +487,32 @@ function extractJsonBlock(text) {
 	// 整轮被误判成「无法解析」——0.1.16 之前真机上出现过。
 	const starts = new Set(fences);
 	// 逐字符找花括号：不用正则，既省一次全文扫描，也免得正则里的 `{` 被误当成控制字符。
-	for (let index = 0; index < text.length; index += 1) if (text.charCodeAt(index) === 123) starts.add(index);
+	// 同时记下**深度 0 的 `{`**：这些才是「顶层对象起点」，不受下面 nearKey 窗口限制，
+	// 于是「裸 JSON 且第一个字段是 2500 字符的 summary」这种报告不会被窗口挡掉。
+	const topLevel = [];
+	let depth = 0;
+	let quote = '';
+	let escaped = false;
+	for (let index = 0; index < text.length; index += 1) {
+		const ch = text[index];
+		if (quote) {
+			if (escaped) escaped = false;
+			else if (ch === '\\') escaped = true;
+			else if (ch === quote) quote = '';
+			continue;
+		}
+		if (ch === '"') {
+			quote = ch;
+			continue;
+		}
+		if (ch === '{') {
+			if (depth === 0) topLevel.push(index);
+			depth += 1;
+			starts.add(index);
+		} else if (ch === '}') {
+			if (depth > 0) depth -= 1;
+		}
+	}
 	const ordered = [...starts].sort((a, b) => b - a);
 	// 预筛：一份 28k 字符、满是代码片段却没给结论的报告有几千个左花括号，每个都从该点
 	// 扫到文末是 O(n²)（≈1.4 亿次字符比较），而且同步跑在宿主主线程上 —— 那段时间
@@ -503,9 +528,13 @@ function extractJsonBlock(text) {
 		return false;
 	};
 	let tried = 0;
+	// 顶层起点只豁免最近 24 个：报告里的代码片段在纯文本层面也是「深度 0 的花括号」，
+	// 全部豁免等于把预筛作废（几千个起点又回到 O(n²)）。而真正的结论对象总在文末。
+	const exempt = new Set(topLevel.slice(-24));
 	for (const start of ordered) {
 		if (tried >= 400) break;
-		if (!nearKey(start)) continue;
+		// 顶层起点必须试：它们只可能有三五个，窗口是给「几千个嵌套花括号」省时间用的。
+		if (!exempt.has(start) && !nearKey(start)) continue;
 		tried += 1;
 		const parsed = tryStart(start);
 		if (parsed) return parsed;
@@ -866,6 +895,18 @@ function createEngine(ctx) {
 	const gates = new Map();
 	const parents = new Map();
 	const reviewerIds = new Set();
+	// 收尾之后审查员仍可能再发一次 `agent/status: idle`（宿主的顺序不保证）。
+	// `finally` 里立刻从 reviewerIds 删掉的话，这一次空闲走到 onAgentStatus 就会
+	// `gateOf(id)` 新建一个空闸门并写进状态文件，攒到 40 个才被淘汰。
+	// 所以收尾时只把 id 挪进这个有上限的 FIFO，真正删除放在 onSubagentEnd。
+	const recentReviewerIds = [];
+	const rememberReviewer = (childId) => {
+		const id = String(childId);
+		const at = recentReviewerIds.indexOf(id);
+		if (at >= 0) recentReviewerIds.splice(at, 1);
+		recentReviewerIds.push(id);
+		while (recentReviewerIds.length > 64) recentReviewerIds.shift();
+	};
 	const inflight = new Map();
 	const log = [];
 	/** 每个工具名只提示一次「写文件但抠不到路径」，避免刷屏。 */
@@ -1316,14 +1357,18 @@ function createEngine(ctx) {
 
 	// ------------------------------------------------------------------ 派遣
 
-	const waitForCapacity = async (agent, controller, need = 1) => {
+	const waitForCapacity = async (agent, controller, need = 1, rootId) => {
 		const subagents = service('subagents');
 		if (!subagents?.capacityOf) return true;
 		const deadline = now() + CAPACITY_MAX_WAIT_MS;
 		while (now() < deadline) {
 			// 中止与「等不到空位」是两件事：调用方要按不同原因收尾，
 			// 否则用户点「中止」会被写成「宿主并发已满…下次空闲再试」，与闸门实际行为相反。
+			// 预备期（`inflight` 已登记、还没派出审查员）点中止走的是 `pendingAbort`：
+			// 那条路不会 abort controller，所以这里必须一起看，否则用户的中止要等到
+			// 空位出现或 90 秒超时才生效 —— 按钮点了像没点。
 			if (controller.signal.aborted) return 'aborted';
+			if (rootId && pendingAbort.has(rootId)) return 'aborted';
 			let capacity;
 			try {
 				capacity = subagents.capacityOf(agent);
@@ -1369,7 +1414,9 @@ function createEngine(ctx) {
 				gate.partial = true;
 			}
 			// 连续失败计数：模型持续不吐 JSON / 持续超时时不能每轮空闲都重烧一次。
-			gate.failStreak = (gate.failStreak ?? 0) + 1;
+			// 但用户中止（stopReason:'aborted'）不是模型失败：算进去会让「我自己点了中止」
+			// 在三次之后变成「请换模型」的建议。
+			if (record.stopReason !== 'aborted') gate.failStreak = (gate.failStreak ?? 0) + 1;
 			gate.attemptedRound = record.round;
 			touch(gate);
 			pushLog(`第 ${record.round} 轮失败：${record.error ?? record.stopReason}（该批改动保留，下次空闲自动重试；连续失败 ${gate.failStreak} 次）`);
@@ -1492,6 +1539,10 @@ function createEngine(ctx) {
 		}
 		const controller = new AbortController();
 		inflight.set(gate.rootSessionId, { controller, reviewId });
+		// 中止要能原样退回派遣前的状态：预备期被用户中止时既不是「失败」，
+		// 也不该把闸门留在 `reviewing`。按 round / findings 反推容易出错（首轮、
+		// 放行后复审、失败重试各不相同），直接记下来最稳。
+		const phaseBefore = gate.phase;
 		gate.phase = 'reviewing';
 		gate.blockOn = prefs.blockOn;
 		gate.maxRounds = prefs.maxRounds;
@@ -1525,7 +1576,7 @@ function createEngine(ctx) {
 		const activations = [];
 
 		try {
-			const enough = await waitForCapacity(agent, controller, teamCount);
+			const enough = await waitForCapacity(agent, controller, teamCount, gate.rootSessionId);
 			if (enough === 'aborted') throw controller.signal.reason ?? new Error('用户中止');
 			if (takePendingAbort(gate.rootSessionId)) throw new Error('审查在准备阶段被中止');
 			if (!enough) throw new Error('宿主并发已满（不抢占其他 agent 的资源），本轮跳过；主 agent 下次空闲时会再试。');
@@ -1709,6 +1760,17 @@ function createEngine(ctx) {
 				pushLog(message);
 				return;
 			}
+			// 用户在预备期（等并发空位 / 解析模型）点中止：这是用户动作，不是模型失败。
+			// 以前它一路走到 `finalizeRound` 的失败分支 —— failStreak+1、phase='failed'、
+			// lastError 写着「审查在准备阶段被中止」，连点三次还会提示「请换模型」；
+			// 而 `maybeDispatch` 里那段专门为用户中止写的豁免分支永远走不到。
+			if (/被中止|用户中止/u.test(message)) {
+				gate.phase = phaseBefore;
+				gate.lastError = undefined;
+				touch(gate);
+				pushLog('审查在准备阶段被用户中止，待审改动保留（需要时手动「立即审查」）');
+				return;
+			}
 			// 我们自己 abort（用户点中止 / 20 分钟超时）时，reason 里带着真实原因；
 			// 旧代码一律记 stopReason:'error'，于是「用户中止」「审查超时」都被显示成
 			// 「失败（error）」，roundErrorText 里那两段文案永远走不到。这里按 reason 还原。
@@ -1739,8 +1801,10 @@ function createEngine(ctx) {
 				} catch {
 					// 已结束的激活对象可能不允许 dispose，忽略。
 				}
-				// 审查员 id 只用于「别把自己的结束当子 agent 写入」：收尾后必须摘掉，
-				// 否则长期运行的宿主里这个集合随子 agent 数量线性增长。
+				// 审查员 id 只用于「别把自己的结束当子 agent 写入」。这里不能直接删：
+				// 收尾之后它还可能再发一次 idle（顺序不保证），删了就会新建空闸门。
+				// 先挪进 FIFO，真正的删除交给 onSubagentEnd。
+				rememberReviewer(activation.childId);
 				reviewerIds.delete(String(activation.childId));
 			}
 			inflight.delete(gate.rootSessionId);
@@ -1865,6 +1929,7 @@ function createEngine(ctx) {
 		// 而 rootSessionOf 每次都要遍历 parents。
 		if (reviewerIds.has(String(info.id))) {
 			parents.delete(String(info.id));
+			reviewerIds.delete(String(info.id));
 			return;
 		}
 		const root = rootSessionOf(String(info.parentSessionId));
@@ -1897,6 +1962,8 @@ function createEngine(ctx) {
 		// 但宿主对 maintenance 类激活不发 subagent/start：漏了这一行就会给审查员
 		// 新建一个永远没人处理的空闸门，还顺手写进状态文件。
 		if (reviewerIds.has(id)) return;
+		// 收尾后（已在 finally 里摘掉）迟到的 idle 同样不能建闸门。
+		if (recentReviewerIds.includes(id)) return;
 		if (status !== 'idle') return;
 		const gate = gateOf(id);
 		if (inflight.has(id)) return;

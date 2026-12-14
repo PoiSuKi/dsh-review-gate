@@ -140,7 +140,6 @@ const prelude = [
 	'clampInt',
 	'WRITE_TOOLS',
 	'NOT_FILE_TOOLS',
-	'fileKey',
 ]
 	.map((name) => `${slice(SOURCE, name)};`)
 	.join('\n');

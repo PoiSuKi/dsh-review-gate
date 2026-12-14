@@ -212,7 +212,21 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.25（当前交付版）
+### 0.1.26（当前交付版）
+
+第 18 轮复审（P0 0 / P1 1 / P2 6）的修复。
+
+- **P1-1 预备期中止不再被记成模型失败、也不用等满 90 秒**：`waitForCapacity()` 的等待循环新增「预备期中止」判据（`pendingAbort.has(rootId)`）—— 以前这条路径不会 abort controller，用户点中止要等并发空位出现或 90 秒超时才生效，然后一路走进 `finalizeRound` 的失败分支：`failStreak + 1`、`phase='failed'`、`lastError` 写着「审查在准备阶段被中止」，连点三次还会给出「请换模型」这种完全错误的建议，而 `maybeDispatch` 里专为用户中止写的豁免分支永远走不到。现在 catch 里先判「是不是用户中止」，是就恢复到派遣前记下的 `phaseBefore`（不再按 round / findings 反推），清掉 `lastError` 只记日志；另外 `finalizeRound` 的失败分支对 `stopReason === 'aborted'` 不再累加 `failStreak`。
+- **P2-1 发布脚本先校验再落盘**：`bump.cjs` 以前是「改完 package.json / market-index.json / INSTALL.md 之后」才检查 README 是否已有同名段落，重跑同版本会先把 `publishTimestamp` 静默刷新掉再报错。现在所有判重与锚点查找都在第一次 `write()` 之前。
+- **P2-2 发版说明不再被当成替换模式**：`readme.replace(anchor, \`${section}${anchor}\`)` 的第二参数是字符串，notes 里出现 `$&` / `$$` / `` $` `` 会被展开（`$&` 会插入整段锚点）。改成函数返回值。
+- **P2-3 市场清单只改「上一版那一行」**：原循环会把 `versions` 里每一行的 `version` 与 `publishTimestamp` 都覆盖成当前版本，一旦保留历史版本行就会被抹平。现在只更新 `row.version === prev` 的那一行，找不到才新增。
+- **P2-4 裸 JSON 的长前缀不再判成「无法解析」**：`extractJsonBlock()` 的预筛原本要求 `"findings"` / `"verdict"` 落在起点后 2000 字符内，审查员不用围栏且把 2500 字符的 `summary` 放最前面时，真正的结论对象会被整轮跳过（`unparsed` → 累加 `failStreak`）。现在线性扫描时顺带记下**深度 0 的 `{`**（真正的顶层对象起点），最近 24 个豁免预筛；嵌套起点照旧预筛，避免退化成 O(n²)。
+- **P2-5 测试不再重复声明 `fileKey`**：它同时出现在切片 `prelude` 与 `names` 里，靠非严格模式容忍重复的函数声明才不报错 —— 谁在前面加一行 `'use strict'` 就会整体 SyntaxError。现在只保留 `names` 里的一份。
+- **P2-6 迟到的审查员空闲不再新建空闸门**：收尾时立刻 `reviewerIds.delete` 的话，审查员随后再发一次 `agent/status: idle`（宿主不保证顺序）就会 `gateOf(id)` 建一个空闸门并写进状态文件，攒到 40 个才淘汰。现在收尾时把 id 挪进上限 64 的 `recentReviewerIds` FIFO，`onAgentStatus` 命中即返回，真正的删除放在 `onSubagentEnd`。
+
+测试：`node --test` **15 项全过**。
+
+### 0.1.25
 
 第 17 轮复审（verdict pass，P0 0 / P1 0 / P2 5）的修复：5 条全部落在「上一轮修了但没修透」的地方。
 
