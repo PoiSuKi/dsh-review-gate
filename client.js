@@ -921,7 +921,7 @@ window.__ModuleLoader__.load({
 							'span',
 							{ style: muted },
 							modelRow
-								? `${msg(tx, 'modelId', '模型')} id：${modelRow.id}`
+								? `${msg(tx, 'modelId', '模型')} ${msg(tx, 'idColon', 'id：')}${modelRow.id}`
 								: msg(tx, 'modelIdHint', '留空 = 跟随本会话正在用的模型；读不到会话模型时才退回目录首项'),
 						),
 					),
@@ -1029,8 +1029,9 @@ window.__ModuleLoader__.load({
 					h(
 						'div',
 						{ style: muted },
-						`占位符：{{reviewId}} {{round}} {{mode}} {{modeLine}} {{cwd}} {{fileCount}} {{files}} {{scopeHint}} {{dimensionFocus}} {{recheckBlock}} {{reportContract}}。` +
-						`必须保留 {{reportContract}}（或等价结尾 json 块），插件靠它读 verdict 与 P0/P1 计数判定闸门是否放行。当前 ${String(draft ?? '').length} 字符。`,
+						`${msg(tx, 'promptPlaceholders', '占位符：{{reviewId}} {{round}} {{mode}} {{modeLine}} {{cwd}} {{fileCount}} {{files}} {{scopeHint}} {{dimensionFocus}} {{recheckBlock}} {{reportContract}}。')}` +
+						`${msg(tx, 'promptContractHint', '必须保留 {{reportContract}}（或等价结尾 json 块），插件靠它读 verdict 与 P0/P1 计数判定闸门是否放行。')}` +
+						`${msg(tx, 'promptChars', '当前')} ${String(draft ?? '').length} ${msg(tx, 'promptCharsUnit', '字符。')}`,
 					),
 				),
 
@@ -1183,6 +1184,13 @@ window.__ModuleLoader__.load({
 				'判定只看两条：① 主 agent 这一轮已经结束（会话转空闲）；② 本轮有还没审过的改动。与代码是主 agent 自己写的、还是它派出子 agent 写的无关；改完后的复审同样只看“有没有改动”。',
 			modelIdHint: '留空 = 跟随本会话正在用的模型；读不到会话模型时才退回目录首项',
 			dispatchExplain: '审查由插件用这里选定的模型另派一个独立会话（provider: spawn，不复用主会话上下文，也不是 fork）。',
+			idColon: 'id：',
+			promptPlaceholders:
+				'占位符：{{reviewId}} {{round}} {{mode}} {{modeLine}} {{cwd}} {{fileCount}} {{files}} {{scopeHint}} {{dimensionFocus}} {{recheckBlock}} {{reportContract}}。',
+			promptContractHint:
+				'必须保留 {{reportContract}}（或等价结尾 json 块），插件靠它读 verdict 与 P0/P1 计数判定闸门是否放行。',
+			promptChars: '当前',
+			promptCharsUnit: '字符。',
 		};
 
 		const en = {
@@ -1291,6 +1299,13 @@ window.__ModuleLoader__.load({
 				'It does not matter whether the main agent or a subagent wrote the code, and a re-review only looks at whether anything changed.',
 			modelIdHint: 'Empty = follow the model this session is using; the catalog default is only used when the session model cannot be read.',
 			dispatchExplain: 'The plugin dispatches a separate session on the model chosen here (provider: spawn, no shared context, not a fork).',
+			idColon: 'id: ',
+			promptPlaceholders:
+				'Placeholders: {{reviewId}} {{round}} {{mode}} {{modeLine}} {{cwd}} {{fileCount}} {{files}} {{scopeHint}} {{dimensionFocus}} {{recheckBlock}} {{reportContract}}. ',
+			promptContractHint:
+				'Keep {{reportContract}} (or an equivalent trailing JSON block); the plugin reads verdict and the P0/P1 counts from it to decide whether to let the delivery through. ',
+			promptChars: 'Currently',
+			promptCharsUnit: 'characters.',
 		};
 
 		return {

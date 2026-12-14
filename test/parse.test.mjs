@@ -128,6 +128,7 @@ const names = [
 	'carriedFindings',
 	'isWriteTool',
 	'isFailedResult',
+	'classifyAbort',
 	'fileKey',
 ];
 const prelude = [
@@ -171,6 +172,7 @@ const {
 	carriedFindings,
 	isWriteTool,
 	isFailedResult,
+	classifyAbort,
 	fileKey,
 	repairBareValues,
 } = scope;
@@ -463,4 +465,15 @@ test('extractPatchPaths：+++ 内容行不会被当成文件路径', () => {
 	// 正常 diff 头（--- a/ 紧跟 +++ b/）仍要认出来。
 	const diff = ['--- a/src/app.js', '+++ b/src/app.js', '@@'].join('\n');
 	assert.deepEqual(extractPatchPaths(diff), ['src/app.js']);
+});
+
+test('classifyAbort：预备期中止不能被记成派遣失败', () => {
+	// 还没派出审查员（inflight 未登记）时用户点中止 —— 准备阶段。
+	assert.equal(classifyAbort(false, '审查在准备阶段被中止'), 'preparing');
+	// 已经派出去后再中止 —— 是一条真实的 aborted 记录。
+	assert.equal(classifyAbort(true, '审查在准备阶段被中止'), 'aborted');
+	// 与中止无关的错误永远走失败分支。
+	assert.equal(classifyAbort(false, '没有可用的审查模型'), 'error');
+	assert.equal(classifyAbort(true, '宿主并发已满'), 'error');
+	assert.equal(classifyAbort(false, undefined), 'error');
 });

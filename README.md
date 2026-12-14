@@ -212,7 +212,21 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.32（当前交付版）
+### 0.1.33（当前交付版）
+
+### 0.1.33（当前交付版）
+
+第 20 轮复审（3 名审查员分别给出 `rg-2-3fcvv-1/2/3`）一致指出的 5 条 P2，全部修完：
+
+- **预备期中止不再被记成「派遣失败」**：中止判定抽成纯函数 `classifyAbort(dispatched, message)`，挪进 `dispatch` 自己的 `catch`（此时 `pending` 还持有 id、`inflight` 里有没有条目就是「派没派出去」的准确答案）。旧实现写在外层 `maybeDispatch` 的 `.catch` 里，而 `finally` 先清 `pending`，那个判据永远为假，于是解析模型阶段点中止会得到 `phase=failed`、`lastError=审查在准备阶段被中止`、`failStreak + 1` 和一条「派遣失败」日志。
+- **失败写入的「部分落地」检测改用根会话闸门**：`gateOf(info.sessionId)` → `rootSessionOf` + 新增 `ensureCwd(gate, sessionId)`。`apply_patch` 给的是相对路径，闸门没有 cwd 时 `statSync` 相对的是宿主进程目录，必然 ENOENT，多文件补丁里已经落地的第一个文件会静默漏审；同时不再为子会话新建空闸门。启发式也只对补丁类工具生效（参数里有 `input`/`patch`/`diff` 文本键），`edit` 那种原子失败不再去 stat。
+- **没有写入的会话不再生成空闸门**：`onAgentStatus` 在 `gateOf(id)` 之前加 `if (!gates.has(id)) return;`。设置页不再被一串「待命」卡片占满，空态能正常出现，`/state` 轮询载荷也不再随会话数线性增长。
+- **提示词卡片的占位符说明接入词典**：`promptPlaceholders` / `promptContractHint` / `promptChars` / `promptCharsUnit` / `idColon` 五个 key 补进 `zh` 与 `en`，英文界面下不再中英混排。
+- **`fix-i18n-zh.cjs` 能读拼接的兜底文案**：第三个参数改为「整段字符串表达式 + `Function` 求值」，遇到变量或模板串会打印行号跳过，不会把半句写进词典。
+
+同时补测试：`classifyAbort` 四种组合（预备期 / 已派出 / 无关错误 / 空消息），`node --test` **21/21** 通过；`npm run check` exit 0。
+
+### 0.1.32
 
 - **P1-1 观察点改成 `tools/result`**：宿主文档写明「最终结果看 `tools/result`，`tools/post-execute` 只用于改写结果」。原来挂在 post-execute 上读 `result.isError`，那一刻拿到的还是中间态，失败的 `edit` / `apply_patch` 会被记成本轮改动，凭空多派一轮审查再白烧一轮复审。新增 `isFailedResult(result)`，`{isError:true}`、`Error` 实例、`{error}`、`{ok:false}` 四种形态都算失败。
 - **P1-2 头部入口补 `t` 兜底**：`conversation.session.header.utilities` 不保证注入 `t`，之前直接塞 `GateEntry`，`props?.t ?? (key) => key` 会让按钮和浮层显示 `entryIdle` / `roundOf` 这类裸 key。现在和设置页一致，注册前包一层 `Entry = (props) => h(GateEntry, { ...props, t })`。

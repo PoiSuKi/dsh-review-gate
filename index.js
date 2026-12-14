@@ -211,6 +211,18 @@ function isFailedResult(result) {
 	return result.ok === false;
 }
 
+/**
+ * 一次失败到底是「用户中止」还是「真出错」。
+ * `dispatched` 指这次派遣有没有把审查员真正派出去（`inflight` 里有没有条目）：
+ * 派出去之前的抛出属于准备阶段（解析模型、等并发空位），用户点中止不该记成失败。
+ * 抽成纯函数是因为它原来写成闭包里的 `isPreparing()`，而 `finally` 先清 `pending`
+ * 再让异常冒到外层，那个判据永远为假 —— 第 19、20 两轮审查都指着这条。
+ */
+function classifyAbort(dispatched, message) {
+	if (!/被中止|用户中止/u.test(String(message ?? ''))) return 'error';
+	return dispatched ? 'aborted' : 'preparing';
+}
+
 /** 每轮最多带进提示词的文件数，防止提示词爆炸。 */
 const MAX_PROMPT_FILES = 40;
 
@@ -1370,6 +1382,22 @@ function createEngine(ctx) {
 
 	hydrate();
 
+	/**
+	 * 把会话的工作目录记到闸门上。
+	 * `apply_patch` 给的是相对路径（`dsh-review-gate/index.js`），没有 cwd 就只能按
+	 * 宿主进程的目录去 stat，结果必然是 ENOENT —— 失败补丁的「已部分落地」检测因此
+	 * 全部失明，还会白建一个 cwd 为空的闸门（第 20 轮 P2-2）。
+	 */
+	const ensureCwd = (gate, sessionId) => {
+		if (!gate || gate.cwd) return gate?.cwd;
+		const root = gate.rootSessionId ?? sessionId;
+		const agents = service('agents');
+		const agent = resolveAgent(agents, sessionId) ?? resolveAgent(agents, root);
+		const cwd = agent?.session?.header?.cwd ?? agent?.cwd ?? agent?.options?.cwd ?? agent?.session?.cwd;
+		if (typeof cwd === 'string' && cwd.length > 0) gate.cwd = cwd;
+		return gate.cwd;
+	};
+
 	const noteWrite = (sessionId, files) => {
 		if (!sessionId || files.length === 0) return;
 		if (reviewerIds.has(sessionId)) return;
@@ -1377,11 +1405,7 @@ function createEngine(ctx) {
 		const gate = gateOf(root);
 		// 尽早把工作目录记下来：首轮派遣之前落盘的状态如果 cwd 为空，重载接管时
 		// 相对路径的待审文件就没法核对（见 keepOnHydrate），只能先保留。
-		if (!gate.cwd) {
-			const agent = resolveAgent(service('agents'), sessionId) ?? resolveAgent(service('agents'), root);
-			const cwd = agent?.session?.header?.cwd ?? agent?.cwd ?? agent?.options?.cwd ?? agent?.session?.cwd;
-			if (typeof cwd === 'string' && cwd.length > 0) gate.cwd = cwd;
-		}
+		ensureCwd(gate, sessionId);
 		// 审查范围：默认「只审代码」——写 README / Word / 设计稿这类文件不惊动审查员；
 		// 想连文档一起审就把设置里的 reviewScope 改成 'all'。
 		const scope = readPrefs(ctx).reviewScope;
@@ -2026,6 +2050,15 @@ function createEngine(ctx) {
 		}
 		try {
 			await runReview(gate, options);
+		} catch (error) {
+			// 中止的判定必须在这里做：`finally` 一执行 `pending` 就没了，
+			// 外面的 catch 再去问「是不是还在预备期」永远得到 false（第 20 轮 P2-1）。
+			// 此刻 `pending` 仍持有 id，`inflight` 有没有登记就是「派没派出去」的准确答案。
+			if (classifyAbort(inflight.has(id), error?.message ?? String(error)) === 'preparing') {
+				pushLog('审查在准备阶段被用户中止，待审改动保留（需要时手动「立即审查」）');
+				return;
+			}
+			throw error;
 		} finally {
 			pending.delete(id);
 			pendingAbort.delete(id);
@@ -2034,8 +2067,6 @@ function createEngine(ctx) {
 
 	const maybeDispatch = (gate, options = {}) => {
 		if (inflight.has(gate.rootSessionId)) return;
-		/** 预备期：已登记要审，但还没真正派出审查员（`inflight` 要等模型解析完才写）。 */
-		const isPreparing = () => pending.has(gate.rootSessionId) && !inflight.has(gate.rootSessionId);
 		const prefs = readPrefs(ctx);
 		if (!prefs.enabled && !options.force) return;
 		if (gate.dirty.size === 0 && gate.findings.length === 0 && !options.force) return;
@@ -2048,17 +2079,8 @@ function createEngine(ctx) {
 			// 标记，它可能来自上一轮的中止；拿它当判据会把「没有可用的审查模型」这类
 			// 真实错误也吞成「用户中止」，日志里连原因都不剩。
 			const userAbort = /被中止|用户中止/u.test(message);
-			if (userAbort) {
-				// 预备期 `runReview` 还没写过 `reviewing`，原 phase 仍然有效 —— 在这里改
-				// 反而会造出「首轮还没跑过却显示待修改」，并把上一轮真实的失败原因抹掉。
-				// 判据同 `runReview`：只有一名审查员都没派出去时，这条中止才属于「准备阶段」。
-				if (isPreparing()) {
-					gate.lastError = undefined;
-					touch(gate);
-					pushLog('审查在准备阶段被用户中止，待审改动保留（需要时手动「立即审查」）');
-					return;
-				}
-			}
+			// 准备阶段的中止已经在 `dispatch` 里处理掉并 return 了（见那里的注释）。
+			if (userAbort && !inflight.has(gate.rootSessionId)) return;
 			gate.phase = 'failed';
 			gate.lastError = message;
 			// 派遣前的失败（没有可用模型 / 找不到 agent / provider 起不来）走的是这条
@@ -2087,12 +2109,22 @@ function createEngine(ctx) {
 			// `apply_patch` 是「按顺序执行、遇到第一个失败即停、不回滚」：多文件补丁里
 			// 第 2 个文件 hunk 不匹配时，第 1 个文件其实已经写进磁盘了。整体当成
 			// 「没有文件被改动」会静默漏掉这批改动 —— 用 mtime 认一下谁刚落地。
-			const failedGate = gateOf(info.sessionId);
-			const landed = extractPaths(info.input).filter((file) => {
-				const stat = statOf(failedGate, file);
-				if (!stat) return false;
-				return Math.abs(now() - Number(stat.at)) <= LANDED_WINDOW_MS;
-			});
+			// 用根会话的闸门：拿子会话 id 新建的闸门既没有 cwd，又会留下一张空卡片。
+			//
+			// 只对补丁类工具做这个启发式：`edit` 的 old_string 不匹配、`write` 被沙箱拒绝
+			// 都是一个字节没落地的原子失败，硬去 stat 只会把「刚才恰好改过同一文件」
+			// 误记成本轮改动。判据是参数里出现了补丁文本键。
+			const patchLike = PATCH_TEXT_KEYS.some((key) => typeof info.input?.[key] === 'string');
+			const failedRoot = rootSessionOf(info.sessionId);
+			const failedGate = patchLike ? gateOf(failedRoot) : undefined;
+			if (failedGate) ensureCwd(failedGate, info.sessionId);
+			const landed = failedGate
+				? extractPaths(info.input).filter((file) => {
+					const stat = statOf(failedGate, file);
+					if (!stat) return false;
+					return Math.abs(now() - Number(stat.at)) <= LANDED_WINDOW_MS;
+				})
+				: [];
 			if (landed.length > 0) {
 				noteWrite(info.sessionId, landed);
 				pushLog(`工具 ${info.name} 报错退出，但补丁已部分落地：记录了 ${landed.length} 个文件`);
@@ -2101,7 +2133,7 @@ function createEngine(ctx) {
 			const key = `${info.name}!failed`;
 			if (!warnedTools.has(key)) {
 				warnedTools.add(key);
-				pushLog(`工具 ${info.name} 调用失败（result.isError），这次没有文件被改动，不计入审查`);
+				pushLog(`工具 ${info.name} 调用失败（isError / error / ok:false），这次没有文件被改动，不计入审查`);
 			}
 			return;
 		}
@@ -2167,6 +2199,10 @@ function createEngine(ctx) {
 		// 收尾后（已在 finally 里摘掉）迟到的 idle 同样不能建闸门。
 		if (recentReviewerIds.includes(id)) return;
 		if (status !== 'idle') return;
+		// 没有闸门 = 这个会话本轮一个文件都没写、也没手动点过审查，没有任何状态可推进。
+		// 旧实现无条件 `gateOf(id)`，每个空闲会话都会留下一个空闸门（上限 40 个），
+		// 设置页把它们全渲染成「待命」卡片，`emptyGates` 空态几乎不出现（第 20 轮 P2-5）。
+		if (!gates.has(id)) return;
 		const gate = gateOf(id);
 		if (inflight.has(id)) return;
 		const prefs = readPrefs(ctx);
