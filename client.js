@@ -54,6 +54,13 @@ window.__ModuleLoader__.load({
 			return PHASE[phase]?.label ?? String(phase ?? '');
 		}
 
+		/** 取词条，缺字典就用内置中文兜底——绝不把 `someKey` 直接甩到界面上。 */
+		function msg(t, key, fallback) {
+			const text = t ? t(key) : key;
+			if (typeof text === 'string' && text.length > 0 && text !== key) return text;
+			return fallback;
+		}
+
 		const card = {
 			border: '1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,.22))',
 			borderRadius: 10,
@@ -213,7 +220,7 @@ window.__ModuleLoader__.load({
 			);
 		}
 
-		function Findings({ findings }) {
+		function Findings({ findings, t }) {
 			if (!Array.isArray(findings) || findings.length === 0) return null;
 			return h(
 				'ul',
@@ -223,16 +230,16 @@ window.__ModuleLoader__.load({
 						'li',
 						{ key: `${item.id}-${index}` },
 						h('span', { style: { color: SEVERITY_COLOR[item.severity], fontWeight: 600 } }, `${item.id ?? item.severity} `),
-						h('span', {}, `${item.title || item.detail || '(无标题)'}`),
+						h('span', {}, `${item.title || item.detail || msg(t, 'noTitle', '(无标题)')}`),
 						item.file ? h('span', { style: { opacity: 0.66 } }, ` · ${item.file}${item.line ? `:${item.line}` : ''}`) : null,
-						item.status === 'fixed' ? h('span', { style: { opacity: 0.66 } }, ' · 已修复') : null,
-						item.suggestion ? h('div', { style: { opacity: 0.7 } }, `建议：${item.suggestion}`) : null,
+						item.status === 'fixed' ? h('span', { style: { opacity: 0.66 } }, ` · ${msg(t, 'fixedMark', '已修复')}`) : null,
+						item.suggestion ? h('div', { style: { opacity: 0.7 } }, `${msg(t, 'suggestion', '建议')}：${item.suggestion}`) : null,
 					),
 				),
 			);
 		}
 
-		function ReportPeek({ record, rootSessionId }) {
+		function ReportPeek({ record, rootSessionId, t }) {
 			const [state, setState] = React.useState('idle');
 			const [text, setText] = React.useState('');
 			const chars = Array.isArray(record?.reportChars) ? record.reportChars : [];
@@ -245,17 +252,17 @@ window.__ModuleLoader__.load({
 					const response = await fetch(`/api/review-gate/report?${query}`, { credentials: 'same-origin', cache: 'no-store' });
 					const data = await response.json();
 					const joined = Array.isArray(data?.reports) ? data.reports.join('\n\n────────\n\n') : '';
-					setText(joined || '（这一轮没有留下原文）');
+					setText(joined || msg(t, 'reportEmpty', '（这一轮没有留下原文）'));
 					setState('done');
 				} catch (error) {
-					setText(`取原文失败：${error?.message ?? error}`);
+					setText(`${msg(t, 'reportFailed', '取原文失败')}：${error?.message ?? error}`);
 					setState('done');
 				}
 			};
 			return h(
 				'details',
 				{ onToggle: (event) => { if (event.currentTarget?.open) void load(); } },
-				h('summary', { style: { fontSize: 12, opacity: 0.7, cursor: 'pointer' } }, `查看原文（${chars.join(' / ')} 字符）`),
+				h('summary', { style: { fontSize: 12, opacity: 0.7, cursor: 'pointer' } }, `${msg(t, 'reportPeek', '查看原文')}（${chars.join(' / ')} ${msg(t, 'chars', '字符')}）`),
 				h(
 					'pre',
 					{
@@ -272,7 +279,7 @@ window.__ModuleLoader__.load({
 							borderRadius: 6,
 						},
 					},
-					state === 'loading' ? '加载中…' : text,
+					state === 'loading' ? msg(t, 'loading', '加载中…') : text,
 				),
 			);
 		}
@@ -317,7 +324,7 @@ window.__ModuleLoader__.load({
 				h(
 					'div',
 					{ style: muted },
-					`${tx('model')}：${gate?.model ? `${gate.model.provider}/${gate.model.model}${gate.model.reasoningEffort ? ` · ${gate.model.reasoningEffort}` : ''}${gate.model.auto ? `（自动：${gate.model.source ?? '跟随本会话'}）` : ''}` : tx('notDispatched')}`,
+					`${tx('model')}：${gate?.model ? `${gate.model.provider}/${gate.model.model}${gate.model.reasoningEffort ? ` · ${gate.model.reasoningEffort}` : ''}${gate.model.auto ? `（${tx('autoPrefix')}：${gate.model.source ?? tx('followSession')}）` : ''}` : tx('notDispatched')}`,
 				),
 				gate?.lastError ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `${tx('lastError')}：${gate.lastError}`) : null,
 				gate?.holdUntilManual
@@ -342,11 +349,11 @@ window.__ModuleLoader__.load({
 						h(
 							'div',
 							{ style: { ...muted, fontFamily: 'ui-monospace, monospace', marginTop: 4, wordBreak: 'break-all' } },
-							`state：${gate.stateFile}${typeof gate.scopeStatSize === 'number' ? `（mtime 快照 ${gate.scopeStatSize} 个）` : ''}`,
+							`${tx('stateLabel')}：${gate.stateFile}${typeof gate.scopeStatSize === 'number' ? `（${tx('mtimeSnapshot')} ${gate.scopeStatSize}）` : ''}`,
 						),
 					)
 					: null,
-				h(Findings, { findings: gate?.findings }),
+				h(Findings, { findings: gate?.findings, t: tx }),
 				records.length > 0
 					? h(
 						'details',
@@ -362,18 +369,18 @@ window.__ModuleLoader__.load({
 									h(
 										'div',
 										{ style: row },
-										h('span', { style: { fontSize: 12, fontWeight: 600 } }, `第 ${record.round} 轮`),
-										record.team ? h('span', { style: { fontSize: 11, opacity: 0.6 } }, '团队协作') : null,
+										h('span', { style: { fontSize: 12, fontWeight: 600 } }, `${tx('roundLabel')} ${record.round}`),
+										record.team ? h('span', { style: { fontSize: 11, opacity: 0.6 } }, tx('teamTag')) : null,
 										h(Counts, { counts: record.counts }),
 										h(
 											'span',
 											{ style: { fontSize: 11, opacity: 0.6 } },
-											`${record.error ? `失败（${record.stopReason ?? 'error'}）` : record.verdict ?? '—'} · ${Math.round((record.durationMs ?? 0) / 1000)}s`,
+											`${record.error ? `${tx('failedTag')}（${record.stopReason ?? 'error'}）` : record.verdict ?? '—'} · ${Math.round((record.durationMs ?? 0) / 1000)}s`,
 										),
 									),
 									record.error ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, record.error) : null,
-									h(Findings, { findings: record.findings }),
-									h(ReportPeek, { record, rootSessionId: gate?.rootSessionId }),
+									h(Findings, { findings: record.findings, t: tx }),
+									h(ReportPeek, { record, rootSessionId: gate?.rootSessionId, t: tx }),
 								),
 
 							),
@@ -431,7 +438,7 @@ window.__ModuleLoader__.load({
 					{
 						role: 'dialog',
 						'aria-modal': 'true',
-						'aria-label': '交付前独立审查',
+						'aria-label': tx('title'),
 						style: {
 							width: 'min(720px, 92vw)',
 							maxHeight: '78vh',
@@ -447,13 +454,13 @@ window.__ModuleLoader__.load({
 						'div',
 						{ style: { ...row, marginBottom: 12 } },
 						h('strong', { style: { fontSize: 14 } }, tx('title')),
-						h('span', { style: { ...muted, flex: 1 } }, `会话 ${String(sessionId ?? '').slice(0, 12)}…`),
+						h('span', { style: { ...muted, flex: 1 } }, `${tx('sessionTag')} ${String(sessionId ?? '').slice(0, 12)}…`),
 						h('button', { ref: closeRef, style: buttonStyle, onClick: onClose }, tx('close')),
 					),
 					notice
 						? h('div', { style: { fontSize: 12, color: '#c0392b', marginBottom: 8 } }, notice)
 						: null,
-					error && !data ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `读取失败：${error}`) : null,
+					error && !data ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `${tx('readFailed')}${error}`) : null,
 					gates.length === 0
 						? h('div', { style: muted }, tx('empty'))
 						: gates.map((gate) => h(GateCard, { key: gate.rootSessionId, gate, onRun, onAbort, t: tx })),
@@ -512,7 +519,7 @@ window.__ModuleLoader__.load({
 				} catch (error2) {
 					// 409（正在准备/正在进行）这类 HTTP 错误不会写进 gate.lastError，
 					// 以前这里空 catch，用户看到的是「点了没反应」。
-					setNotice(`触发失败：${error2?.message ?? String(error2)}`);
+					setNotice(`${tx('runFailed')}：${error2?.message ?? String(error2)}`);
 				} finally {
 					setBusy(false);
 				}
@@ -522,7 +529,7 @@ window.__ModuleLoader__.load({
 				try {
 					await postJson('/api/review-gate/abort', { sessionId: target });
 				} catch (error2) {
-					setNotice(`中止失败：${error2?.message ?? String(error2)}`);
+					setNotice(`${tx('abortFailed')}：${error2?.message ?? String(error2)}`);
 				}
 			};
 
@@ -533,7 +540,7 @@ window.__ModuleLoader__.load({
 					'button',
 					{
 						type: 'button',
-						title: `${tx('title')} · ${info.label}${gate?.model ? ` · ${gate.model.provider}/${gate.model.model}` : ''}`,
+						title: `${tx('title')} · ${phaseLabel(tx, phase)}${gate?.model ? ` · ${gate.model.provider}/${gate.model.model}` : ''}`,
 						onClick: () => setOpen((value) => !value),
 						style: {
 							font: 'inherit',
@@ -647,7 +654,7 @@ window.__ModuleLoader__.load({
 					const data = await postJson('/api/review-gate/settings', { patch });
 					setSettings(data);
 					if (patch.prompt !== undefined) setDraft(data?.values?.prompt ?? '');
-					setNotice(note ?? '已保存');
+					setNotice(note ?? msg(tx, 'saved', '已保存'));
 					// 返回给调用方：服务端会把 maxRounds 之类钳到合法区间，
 					// 输入框要能用返回值回写，否则界面显示 10、实际生效 6。
 					return data;
@@ -660,7 +667,7 @@ window.__ModuleLoader__.load({
 			};
 
 			const toggle = (key) => (event) => {
-				void save({ [key]: event.target.checked }, '已保存');
+				void save({ [key]: event.target.checked }, msg(tx, 'saved', '已保存'));
 			};
 
 			const runFromSettings = async (sessionId, reset) => {
@@ -683,7 +690,7 @@ window.__ModuleLoader__.load({
 			};
 
 			if (!settings && !error) {
-				return h('div', { style: { ...card, fontSize: 13 } }, '正在读取审查设置…');
+				return h('div', { style: { ...card, fontSize: 13 } }, msg(tx, 'loadingSettings', '正在读取审查设置…'));
 			}
 
 			return h(
@@ -1018,6 +1025,26 @@ window.__ModuleLoader__.load({
 			readFailed: '进度读取失败：',
 			emptyGates: '还没有审查记录。主 agent 写完代码、本轮结束后这里会出现第一条。',
 			pluginLog: '插件事件日志',
+			noTitle: '(无标题)',
+			fixedMark: '已修复',
+			suggestion: '建议',
+			reportEmpty: '（这一轮没有留下原文）',
+			reportFailed: '取原文失败',
+			reportPeek: '查看原文',
+			chars: '字符',
+			loading: '加载中…',
+			loadingSettings: '正在读取审查设置…',
+			saved: '已保存',
+			autoPrefix: '自动',
+			followSession: '跟随本会话',
+			stateLabel: 'state',
+			mtimeSnapshot: 'mtime 快照',
+			roundLabel: '第',
+			teamTag: '团队协作',
+			failedTag: '失败',
+			sessionTag: '会话',
+			runFailed: '触发失败',
+			abortFailed: '中止失败',
 			'phase.idle': '待命',
 			'phase.reviewing': '审查中',
 			'phase.awaiting-fix': '待修改',
@@ -1065,6 +1092,26 @@ window.__ModuleLoader__.load({
 			readFailed: 'Could not read progress: ',
 			emptyGates: 'No review record yet. The first entry appears after the main agent finishes a turn that changed files.',
 			pluginLog: 'Plugin event log',
+			noTitle: '(untitled)',
+			fixedMark: 'fixed',
+			suggestion: 'Suggestion',
+			reportEmpty: '(no raw report kept for this round)',
+			reportFailed: 'Could not fetch the raw report',
+			reportPeek: 'View raw report',
+			chars: 'chars',
+			loading: 'Loading…',
+			loadingSettings: 'Reading review settings…',
+			saved: 'Saved',
+			autoPrefix: 'auto',
+			followSession: 'follows this session',
+			stateLabel: 'state',
+			mtimeSnapshot: 'mtime snapshots',
+			roundLabel: 'Round',
+			teamTag: 'team',
+			failedTag: 'Failed',
+			sessionTag: 'Session',
+			runFailed: 'Could not start the review',
+			abortFailed: 'Could not abort',
 			'phase.idle': 'Idle',
 			'phase.reviewing': 'Reviewing',
 			'phase.awaiting-fix': 'Awaiting fixes',

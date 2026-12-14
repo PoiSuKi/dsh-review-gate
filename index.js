@@ -1171,6 +1171,10 @@ function createEngine(ctx) {
 		}
 		// 只清掉「这一轮真正送进提示词」的脏标记：审查期间主 agent 新写的文件要留到下一轮。
 		for (const file of record.reviewedDirty ?? []) dropDirty(gate, file);
+		// 子 agent 写入标记跟着「这批改动被消费掉」一起清，而不是一派出就清：
+		// 失败轮会保留 dirty，若此时标记已清，triggerScope='subagent' 的闸门在下次空闲
+		// 会因为「没有子 agent 写入」直接 return —— 错误文案承诺的重试永远不会发生。
+		gate.fromSubagent = false;
 		touch(gate);
 		pushLog(`第 ${record.round} 轮完成：${gate.phase}（P0=${record.counts.P0} P1=${record.counts.P1} P2=${record.counts.P2}）`);
 	};
@@ -1232,13 +1236,15 @@ function createEngine(ctx) {
 		}
 		const selected = [...pool.values()].slice(0, MAX_PROMPT_FILES);
 		const files = selected.map((file) => file.replaceAll('\\', '/'));
-		if (gate.dirty.size > selected.length) {
-			pushLog(`本轮只送审 ${selected.length} 个文件，还有 ${gate.dirty.size - selected.length} 个留到下一轮`);
-		}
 		const reviewId = `rg-${round}-${Math.random().toString(36).slice(2, 7)}`;
 		// 只有真正进了提示词的文件才算「审过」，剩下的留在 dirty 里等下一轮，
 		// 否则超过 MAX_PROMPT_FILES 的部分会被静默标成已审、永远没人看。
 		const reviewedDirty = new Set(selected.filter((file) => gate.dirty.has(file)));
+		// 复审时 pool 里可能混进 scope-only 的历史文件，用「dirty 减去已送审」算才准。
+		const left = [...gate.dirty].filter((file) => !reviewedDirty.has(file)).length;
+		if (left > 0) {
+			pushLog(`本轮只送审 ${reviewedDirty.size} 个待审文件，还有 ${left} 个留到下一轮`);
+		}
 		const controller = new AbortController();
 		inflight.set(gate.rootSessionId, { controller, reviewId });
 		gate.phase = 'reviewing';
@@ -1287,9 +1293,6 @@ function createEngine(ctx) {
 				reviewerIds.add(String(activation.childId));
 				activations.push(activation);
 			}
-			// 已经派出去才算消化完这批改动；失败时会保留标记，下次 idle 还能重试。
-			gate.fromSubagent = false;
-
 			const timer = setTimeout(() => controller.abort(new Error('审查超时')), REVIEW_TIMEOUT_MS);
 			let results;
 			try {
@@ -1398,6 +1401,20 @@ function createEngine(ctx) {
 			});
 		} catch (error) {
 			const message = error?.message ?? String(error);
+			// 派遣中途抛错（并发被拒 / provider 起不来）时，已经派出去的审查员必须一起收掉，
+			// 否则它们会跑到自然结束，还以 delivery:'parent' 把报告投给主 agent，
+			// 而 inflight 已经清空，下一次空闲还能再派一批 —— 并发被白烧一倍。
+			if (!controller.signal.aborted) controller.abort(error);
+			// 「宿主并发已满」是环境限制（别的 agent 正占着并发），不是模型不吐结论：
+			// 计进 failStreak 会在连续 3 次后提示「请换模型」，把人带向完全错误的排障方向。
+			// 这里只记录状态，等主 agent 下次空闲再试，计数留给真正的模型失败。
+			if (/并发已满/u.test(message)) {
+				gate.phase = 'failed';
+				gate.lastError = message;
+				touch(gate);
+				pushLog(message);
+				return;
+			}
 			finalizeRound(gate, {
 				id: reviewId,
 				round,
@@ -1586,7 +1603,7 @@ function createEngine(ctx) {
 			if ((gate.failStreak ?? 0) >= 3) {
 				if (!gate.failStreakNotified) {
 					gate.failStreakNotified = true;
-					pushLog(`连续 ${gate.failStreak} 轮没有产出可解析的结论，已暂停自动复审；请换模型或在设置页手动「立即审查」`);
+					pushLog(`连续 ${gate.failStreak} 轮没有拿到可用结论，已暂停自动复审；最近一次原因：${gate.lastError ?? '未知'}。请换模型或在设置页手动「立即审查」`);
 				}
 				return;
 			}

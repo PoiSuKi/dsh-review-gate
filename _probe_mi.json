@@ -1,0 +1,48 @@
+{
+  "format": 1,
+  "title": {
+    "zh": "DSH 交付前审查闸门",
+    "en": "DSH Review Gate"
+  },
+  "description": {
+    "zh": "主 agent 交付代码前，用设置里选定的模型另派独立上下文的审查 agent，按 P0/P1/P2 分级审查并驱动复审闭环。",
+    "en": "An independent, pre-delivery code review gate for DSH: dispatches a separate reviewer agent on a chosen model, grades findings P0/P1/P2, and drives the fix-recheck loop."
+  },
+  "plugins": [
+    {
+      "name": "dsh-review-gate",
+      "title": {
+        "zh": "dsh-review-gate · 交付前独立审查闸门",
+        "en": "dsh-review-gate"
+      },
+      "description": {
+        "zh": "主 agent 写完代码、这一轮结束前，插件用独立模型另派审查 agent（独立上下文，不复用主会话），从逻辑/功能/安全/BUG/UI 多维度全量审查，按 P0/P1/P2 分级并逐条给修复建议，回传主 agent；改完自动带清单复审，直到放行或到轮数上限。审查范围、提示词、推理等级、团队协作均可配置，进度在会话头部与会话页实时可见。",
+        "en": "Before delivery, dispatches an isolated reviewer agent on the configured model, reviews logic/features/security/bugs/UI, grades P0/P1/P2 with per-item fixes, reports back to the main agent, then re-reviews after each fix round."
+      },
+      "author": "PoiSuKi",
+      "homepage": "https://github.com/PoiSuKi/dsh-review-gate#readme",
+      "repository": {
+        "url": "https://github.com/PoiSuKi/dsh-review-gate"
+      },
+      "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJjdXJyZW50Q29sb3IiIHN0cm9rZS13aWR0aD0iMS43IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiPgogIDxwYXRoIGQ9Ik0xMiAyLjggNC42IDUuNnY2LjFjMCA0LjIgMy4xIDcuNCA3LjQgOS41IDQuMy0yLjEgNy40LTUuMyA3LjQtOS41VjUuNkwxMiAyLjhaIi8+CiAgPHBhdGggZD0ibTguNyAxMS45IDIuMyAyLjQgNC40LTQuNiIvPgo8L3N2Zz4K",
+      "versions": [
+        {
+          "version": "0.1.15",
+          "publishTimestamp": "2026-12-14T09:05:00Z",
+          "source": {
+            "type": "git",
+            "url": "https://github.com/PoiSuKi/dsh-review-gate",
+            "commit": "__COMMIT__"
+          },
+          "engines": {
+            "dsh": ">=0.1.0"
+          }
+        }
+      ]
+    }
+  ],
+  "metadata": {
+    "homepage": "https://github.com/PoiSuKi/dsh-review-gate",
+    "readme": "https://github.com/PoiSuKi/dsh-review-gate#readme"
+  }
+}

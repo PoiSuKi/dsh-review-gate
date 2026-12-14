@@ -212,7 +212,15 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.14（当前交付版）
+### 0.1.15（当前交付版）
+
+- **P1：`triggerScope=subagent` 下失败不再「假装会重试」**。`gate.fromSubagent = false` 原本写在「三个审查员都派出去之后」，于是失败轮（不可解析 / 超时）保留着 `dirty`，下次空闲却因为「没有子 agent 写入」被 `index.js` 的触发条件直接 `return` —— 错误文案承诺的「下次空闲自动重试」永远不会发生，`failStreak` 也停在 1，连「连续失败暂停」都触发不了。现在这行移到 `finalizeRound` 成功消费 `dirty` 之后：标记只在改动真被审过才清。
+- **派遣中途抛错要收掉已派出的审查员**：团队模式下逐个 `startActivation`，第 2/3 个失败（并发被拒 / provider 起不来）时 `controller` 从没 `abort`，已启动的 1–2 名会跑到自然结束，还以 `delivery:'parent'` 把报告投给主 agent；此时 `inflight` 已清空，下一次空闲还能再派 3 名，并发被白烧一倍。现在 `catch` 开头统一 `controller.abort(error)`。
+- **「还有 N 个留到下一轮」算准**：复审时 `pool` 混入了 `gate.scope` 的历史文件，旧算法 `dirty.size - selected.length` 会低估真正留在 `dirty` 里的数量（例：dirty 45、selected 40 里 8 个是 scope-only，实际留 13，日志写「还有 5 个」）。改成 `dirty` 减去 `reviewedDirty` 的集合差。
+- **「宿主并发已满」不再算模型失败**：这类跳过原本也走 `finalizeRound` 的失败分支，连续 3 次后提示「请换模型」，而真实原因跟模型无关。现在只记 `phase/lastError` 并等下次空闲重试，`failStreak` 留给真正的模型失败；暂停文案也附上最近一次原因。
+- **i18n 继续收口**：`Findings`（无标题 / 已修复 / 建议）、`ReportPeek`（查看原文 / 字符 / 加载中 / 取原文失败 / 空态）、历史轮次（第 N 轮 / 团队协作 / 失败）、`模型（自动：跟随本会话）`、`state` 与 mtime 快照、`会话 …`、`读取失败`、`触发失败` / `中止失败`、`已保存`、`正在读取审查设置…`、浮层的 `aria-label`、头部入口的 title（原来用模块常量 `PHASE` 的中文 `label`，英文界面会出现「Reviewing · 审查中」混排）都接上了 `tx()` / 新增的 `msg(t, key, fallback)`。设置页的长段说明与下拉选项仍是中文。
+
+### 0.1.14
 
 - **P0：`npm test` 自己就是坏的**。脚本写成 `node --test test/`，Node ≥ 22 把位置参数当「文件或通配符」而不是目录，`test/` 被当入口模块加载，直接 `Error: Cannot find module …\test`（exit 1）。任何照 README 跑 `npm test` 的人都会看到失败——包括审查闸门自己。改成 `node --test`（自动发现 `*.test.mjs`），实测 8/8 通过。
 - **P1：设置页的进度卡片漏传 `t`**。`SettingsSection` 里 `h(GateCard, { … })` 没带 `t`，`GateCard` 的 `tx = t ?? ((key) => key)` 退化成恒等函数，于是设置页每张卡片显示成 `1/3 roundOf`、`updated 16:20`、按钮 `run` / `reset`、`model：notDispatched`。头部浮层传了 `t`，同一个组件一处正常一处坏。现在补上。
