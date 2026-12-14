@@ -1,0 +1,842 @@
+/**
+ * dsh-review-gate — Browser half.
+ *
+ * 两处 UI：
+ * 1. `settings.section`：交付前审查的全部设置（模型 / 推理等级 / 团队协作 / 提示词 / 闸门规则），
+ *    外加一个实时刷新的审查进度区（所有会话的闸门状态、每轮计数与逐条问题）。
+ * 2. `conversation.input.right`：composer 右侧的紧凑入口，显示当前会话的闸门状态，
+ *    点开是浮层（portal 到 body），能在会话里直接看进度、手动触发一次审查或中止。
+ *
+ * 数据全部走 Host 半边的 `/api/review-gate/*` 路由（与设置页读写同一个命名空间），
+ * 不复制一份客户端配置，避免两处状态打架。
+ */
+
+window.__ModuleLoader__.load({
+	id: 'dsh-review-gate',
+	factory(require) {
+		const React = require('react');
+		const h = React.createElement;
+
+		// react-dom 只在需要 portal 时用；拿不到就退回原位渲染。
+		const createPortal = (() => {
+			try {
+				const dom = require('react-dom');
+				if (typeof dom?.createPortal === 'function') return dom.createPortal.bind(dom);
+				if (typeof dom?.default?.createPortal === 'function') return dom.default.createPortal.bind(dom.default);
+			} catch {
+				// 忽略：没有 portal 也能用，只是浮层会被 composer 裁剪。
+			}
+			return null;
+		})();
+
+		const NS = 'review-gate';
+
+		/** 阶段文案与配色。 */
+		const PHASE = {
+			idle: { label: '待命', color: '#8a8f98' },
+			reviewing: { label: '审查中', color: '#2f6feb' },
+			'awaiting-fix': { label: '待修改', color: '#c76a00' },
+			passed: { label: '已放行', color: '#1f8b4c' },
+			blocked: { label: '已阻塞', color: '#c0392b' },
+			failed: { label: '失败', color: '#c0392b' },
+		};
+
+		const SEVERITY_COLOR = { P0: '#c0392b', P1: '#c76a00', P2: '#5b6b7b' };
+
+		const card = {
+			border: '1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,.22))',
+			borderRadius: 10,
+			padding: '12px 14px',
+			display: 'flex',
+			flexDirection: 'column',
+			gap: 10,
+			marginBottom: 12,
+		};
+
+		const row = {
+			display: 'flex',
+			alignItems: 'center',
+			gap: 10,
+			flexWrap: 'wrap',
+		};
+
+		const labelStyle = {
+			fontSize: 12,
+			opacity: 0.72,
+			minWidth: 88,
+		};
+
+		const inputStyle = {
+			font: 'inherit',
+			fontSize: 13,
+			padding: '5px 8px',
+			borderRadius: 7,
+			border: '1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,.3))',
+			background: 'var(--dsw-alias-surface-raised, transparent)',
+			color: 'inherit',
+			minWidth: 150,
+		};
+
+		const buttonStyle = {
+			font: 'inherit',
+			fontSize: 12,
+			padding: '5px 10px',
+			borderRadius: 7,
+			border: '1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,.3))',
+			background: 'transparent',
+			color: 'inherit',
+			cursor: 'pointer',
+		};
+
+		const muted = { fontSize: 12, opacity: 0.68, lineHeight: 1.6 };
+
+		async function request(path, init) {
+			const response = await fetch(path, {
+				credentials: 'same-origin',
+				cache: 'no-store',
+				...init,
+			});
+			let data = {};
+			try {
+				data = await response.json();
+			} catch {
+				data = {};
+			}
+			if (!response.ok || data?.ok === false) {
+				const error = new Error(data?.error ?? `HTTP ${response.status}`);
+				error.payload = data;
+				throw error;
+			}
+			return data;
+		}
+
+		const postJson = (path, body) =>
+			request(path, {
+				method: 'POST',
+				headers: { 'content-type': 'application/json' },
+				body: JSON.stringify(body ?? {}),
+			});
+
+		/** 每 ms 轮询一次；组件卸载即停。 */
+		function usePoll(load, ms) {
+			const [state, setState] = React.useState({ data: null, error: '' });
+			const run = React.useRef(load);
+			run.current = load;
+			React.useEffect(() => {
+				let alive = true;
+				const tick = async () => {
+					try {
+						const data = await run.current();
+						if (alive) setState({ data, error: '' });
+					} catch (error) {
+						if (alive) setState((prev) => ({ data: prev.data, error: error?.message ?? String(error) }));
+					}
+				};
+				tick();
+				const timer = setInterval(tick, ms);
+				return () => {
+					alive = false;
+					clearInterval(timer);
+				};
+			}, [ms]);
+			return state;
+		}
+
+		const fmtTime = (ms) => {
+			if (!ms) return '—';
+			try {
+				return new Date(ms).toLocaleTimeString();
+			} catch {
+				return '—';
+			}
+		};
+
+		function Counts({ counts }) {
+			return h(
+				'span',
+				{ style: { display: 'inline-flex', gap: 6, alignItems: 'center' } },
+				['P0', 'P1', 'P2'].map((severity) =>
+					h(
+						'span',
+						{
+							key: severity,
+							style: {
+								fontSize: 11,
+								fontWeight: 600,
+								padding: '1px 6px',
+								borderRadius: 999,
+								color: (counts?.[severity] ?? 0) > 0 ? '#fff' : SEVERITY_COLOR[severity],
+								background: (counts?.[severity] ?? 0) > 0 ? SEVERITY_COLOR[severity] : 'transparent',
+								border: `1px solid ${SEVERITY_COLOR[severity]}`,
+							},
+						},
+						`${severity} ${counts?.[severity] ?? 0}`,
+					),
+				),
+			);
+		}
+
+		function PhaseBadge({ phase }) {
+			const info = PHASE[phase] ?? { label: phase ?? '未知', color: '#8a8f98' };
+			return h(
+				'span',
+				{
+					style: {
+						fontSize: 11,
+						fontWeight: 600,
+						padding: '2px 8px',
+						borderRadius: 999,
+						color: info.color,
+						border: `1px solid ${info.color}`,
+					},
+				},
+				info.label,
+			);
+		}
+
+		function Findings({ findings }) {
+			if (!Array.isArray(findings) || findings.length === 0) return null;
+			return h(
+				'ul',
+				{ style: { margin: '4px 0 0', paddingLeft: 16, fontSize: 12, lineHeight: 1.7 } },
+				findings.slice(0, 60).map((item, index) =>
+					h(
+						'li',
+						{ key: `${item.id}-${index}` },
+						h('span', { style: { color: SEVERITY_COLOR[item.severity], fontWeight: 600 } }, `${item.id ?? item.severity} `),
+						h('span', {}, `${item.title || item.detail || '(无标题)'}`),
+						item.file ? h('span', { style: { opacity: 0.66 } }, ` · ${item.file}${item.line ? `:${item.line}` : ''}`) : null,
+						item.status === 'fixed' ? h('span', { style: { opacity: 0.66 } }, ' · 已修复') : null,
+						item.suggestion ? h('div', { style: { opacity: 0.7 } }, `建议：${item.suggestion}`) : null,
+					),
+				),
+			);
+		}
+
+		function GateCard({ gate, onRun, onAbort, running }) {
+			const records = Array.isArray(gate?.records) ? gate.records : [];
+			return h(
+				'div',
+				{ style: card },
+				h(
+					'div',
+					{ style: row },
+					h(PhaseBadge, { phase: gate?.phase }),
+					h('span', { style: { fontSize: 12, opacity: 0.7 } }, `第 ${gate?.round ?? 0}/${gate?.maxRounds ?? 3} 轮`),
+					h(Counts, { counts: gate?.counts }),
+					h('span', { style: { fontSize: 11, opacity: 0.5 } }, `更新 ${fmtTime(gate?.updatedAt)}`),
+					gate?.inflight ? h('span', { style: { fontSize: 11, color: '#2f6feb' } }, '● 进行中') : null,
+					h('span', { style: { flex: 1 } }),
+					h('button', { style: buttonStyle, onClick: () => onRun?.(gate?.rootSessionId, false), disabled: running }, '立即审查'),
+					h('button', { style: buttonStyle, onClick: () => onRun?.(gate?.rootSessionId, true), disabled: running }, '重开闸门'),
+					gate?.inflight ? h('button', { style: buttonStyle, onClick: () => onAbort?.(gate?.rootSessionId) }, '中止') : null,
+				),
+				h(
+					'div',
+					{ style: muted },
+					`审查模型：${gate?.model ? `${gate.model.provider}/${gate.model.model}${gate.model.reasoningEffort ? ` · ${gate.model.reasoningEffort}` : ''}${gate.model.auto ? `（自动：${gate.model.source ?? '跟随本会话'}）` : ''}` : '未派遣'}`,
+				),
+				gate?.lastError ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `最近错误：${gate.lastError}`) : null,
+				Array.isArray(gate?.scope) && gate.scope.length > 0
+					? h(
+						'details',
+						{},
+						h('summary', { style: { ...muted, cursor: 'pointer' } }, `本轮审查范围（${gate.scope.length} 个文件）`),
+						h('div', { style: { ...muted, fontFamily: 'ui-monospace, monospace', marginTop: 4 } }, gate.scope.join('\n')),
+					)
+					: null,
+				Array.isArray(gate?.dirtyFiles) && gate.dirtyFiles.length > 0
+					? h('div', { style: muted }, `待审改动：${gate.dirtyFiles.length} 个文件 · ${gate.dirtyFiles.slice(0, 4).join('、')}${gate.dirtyFiles.length > 4 ? ' …' : ''}`)
+					: null,
+				h(Findings, { findings: gate?.findings }),
+				records.length > 0
+					? h(
+						'details',
+						{},
+						h('summary', { style: { ...muted, cursor: 'pointer' } }, `历史轮次（${records.length}）`),
+						records
+							.slice()
+							.reverse()
+							.map((record, index) =>
+								h(
+									'div',
+									{ key: `${record.id}-${index}`, style: { marginTop: 8, borderTop: '1px dashed rgba(127,127,127,.25)', paddingTop: 8 } },
+									h(
+										'div',
+										{ style: row },
+										h('span', { style: { fontSize: 12, fontWeight: 600 } }, `第 ${record.round} 轮`),
+										record.team ? h('span', { style: { fontSize: 11, opacity: 0.6 } }, '团队协作') : null,
+										h(Counts, { counts: record.counts }),
+										h('span', { style: { fontSize: 11, opacity: 0.6 } }, `${record.error ? '失败' : record.verdict ?? '—'} · ${Math.round((record.durationMs ?? 0) / 1000)}s`),
+									),
+									record.error ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, record.error) : null,
+									h(Findings, { findings: record.findings }),
+								),
+							),
+					)
+					: null,
+			);
+		}
+
+		function GateModal({ sessionId, data, error, onClose, onRun, onAbort }) {
+			const gates = Array.isArray(data?.gates) ? data.gates : [];
+			const node = h(
+				'div',
+				{
+					style: {
+						position: 'fixed',
+						inset: 0,
+						zIndex: 2147483000,
+						display: 'flex',
+						alignItems: 'flex-start',
+						justifyContent: 'center',
+						paddingTop: '8vh',
+						background: 'rgba(0,0,0,.32)',
+						fontSize: 13,
+					},
+					onMouseDown: (event) => {
+						if (event.target === event.currentTarget) onClose?.();
+					},
+				},
+				h(
+					'div',
+					{
+						style: {
+							width: 'min(720px, 92vw)',
+							maxHeight: '78vh',
+							overflow: 'auto',
+							borderRadius: 12,
+							padding: 16,
+							background: 'var(--dsw-alias-surface-base, Canvas)',
+							color: 'CanvasText',
+							boxShadow: '0 18px 60px rgba(0,0,0,.35)',
+						},
+					},
+					h(
+						'div',
+						{ style: { ...row, marginBottom: 12 } },
+						h('strong', { style: { fontSize: 14 } }, '交付前独立审查'),
+						h('span', { style: { ...muted, flex: 1 } }, `会话 ${String(sessionId ?? '').slice(0, 12)}…`),
+						h('button', { style: buttonStyle, onClick: onClose }, '关闭'),
+					),
+					error && !data ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `读取失败：${error}`) : null,
+					gates.length === 0
+						? h('div', { style: muted }, '这个会话还没有审查记录。主 agent 派出子 agent 写完代码、本轮结束后会自动开始第一轮审查；也可以点下面的按钮手动跑一轮。')
+						: gates.map((gate) => h(GateCard, { key: gate.rootSessionId, gate, onRun, onAbort })),
+					h(
+						'div',
+						{ style: { ...row, marginTop: 8 } },
+						h('button', { style: buttonStyle, onClick: () => onRun?.(sessionId, false) }, '立即审查'),
+						h('button', { style: buttonStyle, onClick: () => onRun?.(sessionId, true) }, '重开闸门（清空历史问题）'),
+					),
+				),
+			);
+			return createPortal && typeof document !== 'undefined' ? createPortal(node, document.body) : node;
+		}
+
+		/**
+		 * 会话头部工具栏（`conversation.session.header.utilities`）的入口。
+		 *
+		 * 就在「对话 / 轨迹 / 上下文」这条标签行的右侧：一眼看到本轮审查到哪一步，
+		 * 点开是浮层 —— 逐条 P0/P1/P2、历史轮次、手动触发与中止都在里面。
+		 */
+		function GateEntry(props) {
+			// 头部槽位的 props 形状在不同 Host 版本上不完全一致，逐个兜底；
+			// 都取不到时留空，state 路由会退化成「全局最近一个闸门」，仍然可用。
+			const sessionId = props?.sessionId ?? props?.session?.id ?? props?.activeSessionId ?? undefined;
+			const [open, setOpen] = React.useState(false);
+			const [busy, setBusy] = React.useState(false);
+			const { data, error } = usePoll(
+				() => request(`/api/review-gate/state${sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ''}`),
+				1500,
+			);
+			const gate = Array.isArray(data?.gates) ? data.gates[0] : undefined;
+			const phase = gate?.phase ?? 'idle';
+			const info = PHASE[phase] ?? PHASE.idle;
+			const counts = gate?.counts ?? { P0: 0, P1: 0, P2: 0 };
+			const suffix = phase === 'reviewing'
+				? '…'
+				: (counts.P0 ?? 0) + (counts.P1 ?? 0) > 0
+					? ` ${counts.P0 + counts.P1}`
+					: '';
+
+			const run = async (target, reset) => {
+				if (!target) return;
+				setBusy(true);
+				try {
+					await postJson('/api/review-gate/run', { sessionId: target, reset: reset === true });
+				} catch (error2) {
+					// 失败原因会出现在浮层的 gate.lastError 里，这里不额外弹窗。
+				} finally {
+					setBusy(false);
+				}
+			};
+			const abort = async (target) => {
+				try {
+					await postJson('/api/review-gate/abort', { sessionId: target });
+				} catch {
+					// ignore
+				}
+			};
+
+			return h(
+				'div',
+				{ style: { display: 'inline-flex', alignItems: 'center' } },
+				h(
+					'button',
+					{
+						type: 'button',
+						title: `交付前独立审查 · ${info.label}${gate?.model ? ` · ${gate.model.provider}/${gate.model.model}` : ''}`,
+						onClick: () => setOpen((value) => !value),
+						style: {
+							font: 'inherit',
+							fontSize: 11,
+							lineHeight: 1,
+							display: 'inline-flex',
+							alignItems: 'center',
+							gap: 5,
+							height: 24,
+							padding: '0 9px',
+							borderRadius: 999,
+							border: `1px solid ${info.color}`,
+							color: info.color,
+							background: 'transparent',
+							cursor: 'pointer',
+							whiteSpace: 'nowrap',
+						},
+					},
+					h('span', { style: { width: 7, height: 7, borderRadius: 999, background: info.color, opacity: phase === 'idle' ? 0.45 : 1 } }),
+					`审查${suffix}`,
+				),
+				open
+					? h(GateModal, {
+						sessionId: sessionId ?? gate?.rootSessionId,
+						data,
+						error,
+						onClose: () => setOpen(false),
+						onRun: (target, reset) => {
+							void run(target, reset);
+						},
+						onAbort: (target) => {
+							void abort(target);
+						},
+					})
+					: null,
+			);
+		}
+
+		/** 设置页整页。 */
+		function SettingsSection(props) {
+			const t = props?.t ?? ((key) => key);
+			const [settings, setSettings] = React.useState(null);
+			const [error, setError] = React.useState('');
+			const [notice, setNotice] = React.useState('');
+			const [busy, setBusy] = React.useState(false);
+			const [draft, setDraft] = React.useState(null);
+			const [efforts, setEfforts] = React.useState([]);
+			const [effortNote, setEffortNote] = React.useState('');
+
+			const progress = usePoll(() => request('/api/review-gate/state'), 2000);
+
+			React.useEffect(() => {
+				let alive = true;
+				request('/api/review-gate/settings')
+					.then((data) => {
+						if (!alive) return;
+						setSettings(data);
+						setDraft(data?.values?.prompt ?? '');
+					})
+					.catch((error2) => {
+						if (alive) setError(error2?.message ?? String(error2));
+					});
+				return () => {
+					alive = false;
+				};
+			}, []);
+
+			const values = settings?.values ?? {};
+			const catalog = Array.isArray(settings?.catalog) ? settings.catalog : [];
+			const providerRow = catalog.find((rowItem) => rowItem.id === values.provider) ?? undefined;
+			const modelRow = providerRow?.models?.find((item) => item.id === values.model);
+
+			// 模型变了就重新取推理等级（每个模型支持的等级不一样）。
+			React.useEffect(() => {
+				let alive = true;
+				if (!values.provider || !values.model) {
+					setEfforts([]);
+					return () => {
+						alive = false;
+					};
+				}
+				request(`/api/review-gate/efforts?provider=${encodeURIComponent(values.provider)}&model=${encodeURIComponent(values.model)}`)
+					.then((data) => {
+						if (!alive) return;
+						setEfforts(Array.isArray(data?.efforts) ? data.efforts : []);
+						setEffortNote(data?.defaultEffort ?? '');
+					})
+					.catch(() => {
+						if (alive) setEfforts([]);
+					});
+				return () => {
+					alive = false;
+				};
+			}, [values.provider, values.model]);
+
+			const save = async (patch, note) => {
+				setBusy(true);
+				setError('');
+				setNotice('');
+				try {
+					const data = await postJson('/api/review-gate/settings', { patch });
+					setSettings(data);
+					if (patch.prompt !== undefined) setDraft(data?.values?.prompt ?? '');
+					setNotice(note ?? '已保存');
+				} catch (error2) {
+					setError(error2?.message ?? String(error2));
+				} finally {
+					setBusy(false);
+				}
+			};
+
+			const toggle = (key) => (event) => {
+				void save({ [key]: event.target.checked }, '已保存');
+			};
+
+			const runFromSettings = async (sessionId, reset) => {
+				if (!sessionId) return;
+				try {
+					await postJson('/api/review-gate/run', { sessionId, reset: reset === true });
+				} catch (error2) {
+					setError(error2?.message ?? String(error2));
+				}
+			};
+			const abortFromSettings = async (sessionId) => {
+				try {
+					await postJson('/api/review-gate/abort', { sessionId });
+				} catch (error2) {
+					setError(error2?.message ?? String(error2));
+				}
+			};
+
+			if (!settings && !error) {
+				return h('div', { style: { ...card, fontSize: 13 } }, '正在读取审查设置…');
+			}
+
+			return h(
+				'div',
+				{ style: { display: 'flex', flexDirection: 'column', gap: 14, fontSize: 13 } },
+				h(
+					'div',
+					{},
+					h('div', { style: { fontSize: 15, fontWeight: 600 } }, t('title')),
+					h('div', { style: { ...muted, marginTop: 4 } }, t('intro')),
+				),
+				error ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, error) : null,
+				notice ? h('div', { style: { fontSize: 12, color: '#1f8b4c' } }, notice) : null,
+
+				h(
+					'div',
+					{ style: card },
+					h('div', { style: { fontWeight: 600 } }, '开关'),
+					h(
+						'label',
+						{ style: { ...row, cursor: 'pointer' } },
+						h('input', { type: 'checkbox', checked: values.enabled !== false, onChange: toggle('enabled'), disabled: busy }),
+						h('span', {}, '启用交付前独立审查'),
+						h('span', { style: muted }, '（主 agent 这一轮结束、且本轮有未审改动时自动开始；谁写的代码都算）'),
+					),
+					h(
+						'label',
+						{ style: { ...row, cursor: 'pointer' } },
+						h('input', { type: 'checkbox', checked: values.team === true, onChange: toggle('team'), disabled: busy }),
+						h('span', {}, '智能体团队协作'),
+						h('span', { style: muted }, '（并行派 3 名审查员：逻辑/功能/BUG、安全/性能、UI/可维护性，再由插件合并去重判定）'),
+					),
+					h(
+						'label',
+						{ style: { ...row, cursor: 'pointer' } },
+						h('input', { type: 'checkbox', checked: values.autoRecheck !== false, onChange: toggle('autoRecheck'), disabled: busy }),
+						h('span', {}, '修改后自动复审'),
+						h('span', { style: muted }, '（主 agent 改完、本轮结束时自动带上一轮问题清单复审；关掉就只能手动点“立即审查”）'),
+					),
+				),
+
+				h(
+					'div',
+					{ style: card },
+					h('div', { style: { fontWeight: 600 } }, '触发条件'),
+					h(
+						'div',
+						{ style: row },
+						h('span', { style: labelStyle }, '触发范围'),
+						h(
+							'select',
+							{
+								style: inputStyle,
+								value: values.triggerScope ?? 'any',
+								disabled: busy,
+								onChange: (event) => {
+									void save({ triggerScope: event.target.value }, '触发范围已保存');
+								},
+							},
+							h('option', { key: 'any', value: 'any' }, '本轮结束有未审改动就审（谁写的都审）'),
+							h('option', { key: 'subagent', value: 'subagent' }, '只审子 agent 写的代码'),
+						),
+					),
+					h(
+						'div',
+						{ style: muted },
+						'判定只看两条：① 主 agent 这一轮已经结束（会话转空闲）；② 本轮有还没审过的改动。与代码是主 agent 自己写的、还是它派出子 agent 写的无关；改完后的复审同样只看“有没有改动”。',
+					),
+				),
+
+				h(
+					'div',
+					{ style: card },
+					h('div', { style: { fontWeight: 600 } }, '审查模型'),
+					h(
+						'div',
+						{ style: row },
+						h('span', { style: labelStyle }, '供应商'),
+						h(
+							'select',
+							{
+								style: inputStyle,
+								value: values.provider ?? '',
+								disabled: busy,
+								onChange: (event) => {
+									const provider = event.target.value;
+									const first = catalog.find((item) => item.id === provider)?.models?.[0]?.id ?? '';
+									void save({ provider, model: first, reasoningEffort: '' }, '模型已保存');
+								},
+							},
+							[h('option', { key: '', value: '' }, '（自动：跟随本会话模型）')].concat(
+								catalog.map((item) => h('option', { key: item.id, value: item.id }, item.name ?? item.id)),
+							),
+						),
+						h('span', { style: labelStyle }, '模型'),
+						h(
+							'select',
+							{
+								style: inputStyle,
+								value: values.model ?? '',
+								disabled: busy || !providerRow,
+								onChange: (event) => {
+									void save({ provider: values.provider ?? '', model: event.target.value, reasoningEffort: '' }, '模型已保存');
+								},
+							},
+							[h('option', { key: '', value: '' }, providerRow ? '（跟随本会话模型）' : '（先选供应商）')].concat(
+								(providerRow?.models ?? []).map((item) => h('option', { key: item.id, value: item.id }, item.name ?? item.id)),
+							),
+						),
+					),
+					h(
+						'div',
+						{ style: row },
+						h('span', { style: labelStyle }, '推理等级'),
+						h(
+							'select',
+							{
+								style: inputStyle,
+								value: values.reasoningEffort ?? '',
+								disabled: busy || efforts.length === 0,
+								onChange: (event) => {
+									void save({ reasoningEffort: event.target.value }, '推理等级已保存');
+								},
+							},
+							[h('option', { key: '', value: '' }, efforts.length > 0 ? `模型默认${effortNote ? `（${effortNote}）` : ''}` : '该模型没有可调等级')].concat(
+								efforts.map((item) => h('option', { key: item.id, value: item.id }, item.name ?? item.id)),
+							),
+						),
+						h('span', { style: muted }, modelRow ? `模型 id：${modelRow.id}` : '留空 = 跟随本会话正在用的模型；读不到会话模型时才退回目录首项'),
+					),
+					h(
+						'div',
+						{ style: muted },
+						'审查由插件用这里选定的模型**另派一个独立会话**（`provider: spawn`，不复用主会话上下文，也不是 fork）。',
+					),
+				),
+
+				h(
+					'div',
+					{ style: card },
+					h('div', { style: { fontWeight: 600 } }, '闸门规则'),
+					h(
+						'div',
+						{ style: row },
+						h('span', { style: labelStyle }, '阻断等级'),
+						...['P0', 'P1', 'P2'].map((severity) =>
+							h(
+								'label',
+								{ key: severity, style: { ...row, gap: 6, cursor: 'pointer' } },
+								h('input', {
+									type: 'checkbox',
+									checked: String(values.blockOn ?? 'P0,P1').split(',').includes(severity),
+									disabled: busy,
+									onChange: (event) => {
+										const current = new Set(String(values.blockOn ?? 'P0,P1').split(',').filter(Boolean));
+										if (event.target.checked) current.add(severity);
+										else current.delete(severity);
+										void save({ blockOn: [...current].join(',') }, '闸门规则已保存');
+									},
+								}),
+								severity,
+							),
+						),
+						h('span', { style: muted }, '选中的等级只要还有一条没修完，就不放行'),
+					),
+					h(
+						'div',
+						{ style: row },
+						h('span', { style: labelStyle }, '最多复审'),
+						h('input', {
+							type: 'number',
+							min: 1,
+							max: 6,
+							style: { ...inputStyle, minWidth: 70 },
+							defaultValue: values.maxRounds ?? 3,
+							disabled: busy,
+							onBlur: (event) => {
+								void save({ maxRounds: Number(event.target.value) || 3 }, '复审轮数已保存');
+							},
+						}),
+						h('span', { style: muted }, '轮（1–6）。到上限仍有阻断问题就标记「已阻塞」并停止自动复审'),
+					),
+				),
+
+				h(
+					'div',
+					{ style: card },
+					h(
+						'div',
+						{ style: row },
+						h('span', { style: { fontWeight: 600, flex: 1 } }, '审查提示词'),
+						h('button', { style: buttonStyle, disabled: busy, onClick: () => setDraft(settings?.defaults?.prompt ?? '') }, '填入默认提示词'),
+						h('button', {
+							style: buttonStyle,
+							disabled: busy,
+							onClick: () => {
+								void save({ prompt: settings?.defaults?.prompt ?? '' }, '已恢复默认提示词');
+							},
+						}, '恢复默认并保存'),
+						h('button', {
+							style: buttonStyle,
+							disabled: busy,
+							onClick: () => {
+								void save({ prompt: draft ?? '' }, '提示词已保存');
+							},
+						}, '保存提示词'),
+					),
+					h('textarea', {
+						value: draft ?? '',
+						spellCheck: false,
+						onChange: (event) => setDraft(event.target.value),
+						style: {
+							...inputStyle,
+							width: '100%',
+							minHeight: 240,
+							fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+							fontSize: 12,
+							lineHeight: 1.55,
+							resize: 'vertical',
+						},
+					}),
+					h(
+						'div',
+						{ style: muted },
+						`占位符：{{reviewId}} {{round}} {{mode}} {{modeLine}} {{cwd}} {{fileCount}} {{files}} {{scopeHint}} {{dimensionFocus}} {{recheckBlock}} {{reportContract}}。` +
+						`必须保留 {{reportContract}}（或等价结尾 json 块），插件靠它读 verdict 与 P0/P1 计数判定闸门是否放行。当前 ${String(draft ?? '').length} 字符。`,
+					),
+				),
+
+				h(
+					'div',
+					{ style: card },
+					h(
+						'div',
+						{ style: row },
+						h('span', { style: { fontWeight: 600, flex: 1 } }, '审查进度'),
+						h('span', { style: muted }, `每 2 秒刷新 · ${fmtTime(progress.data?.serverTime)}`),
+					),
+					progress.error && !progress.data ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `进度读取失败：${progress.error}`) : null,
+					(progress.data?.gates ?? []).length === 0
+						? h('div', { style: muted }, '还没有审查记录。主 agent 派出子 agent 写代码并结束本轮后，这里会出现第一条。')
+						: (progress.data?.gates ?? []).map((gate) =>
+							h(GateCard, {
+								key: gate.rootSessionId,
+								gate,
+								running: busy,
+								onRun: (sessionId, reset) => {
+									void runFromSettings(sessionId, reset);
+								},
+								onAbort: (sessionId) => {
+									void abortFromSettings(sessionId);
+								},
+							}),
+						),
+					(progress.data?.log ?? []).length > 0
+						? h(
+							'details',
+							{},
+							h('summary', { style: { ...muted, cursor: 'pointer' } }, '插件事件日志'),
+							h(
+								'div',
+								{ style: { ...muted, fontFamily: 'ui-monospace, monospace', marginTop: 6 } },
+								(progress.data?.log ?? []).slice().reverse().map((entry) => h('div', { key: `${entry.at}-${entry.text}` }, `${fmtTime(entry.at)}  ${entry.text}`)),
+							),
+						)
+						: null,
+				),
+			);
+		}
+
+		const zh = {
+			nav: '交付前审查',
+			title: '交付前独立审查',
+			intro:
+				'派出子 agent 写完代码后，插件用下面选定的模型**另派一个独立会话**做代码审查（逻辑/功能/安全/BUG/UI 全量），' +
+				'按 P0/P1/P2 分级回传给当前会话的 agent；主 agent 改完、本轮结束自动复审，直到没有阻断问题或到达轮数上限。' +
+				'审查是只读的，不会与主 agent 自己的审查抢资源或覆盖结论。',
+		};
+
+		const en = {
+			nav: 'Pre-delivery review',
+			title: 'Pre-delivery review',
+			intro:
+				'After a subagent writes code, the plugin dispatches a separate review agent on the model selected below ' +
+				'(independent context, not a fork). Findings are graded P0/P1/P2 and delivered back to the session agent, ' +
+				'then re-reviewed automatically after the fixes.',
+		};
+
+		return {
+			name: 'dsh-review-gate',
+			inject: ['slots', 'locale'],
+			apply(ctx) {
+				ctx.effect(
+					() =>
+						ctx.locale.register(NS, {
+							zh,
+							en,
+						}),
+					'dsh-review-gate: dictionaries',
+				);
+				const t = ctx.locale.bind(NS);
+				const Section = (props) => h(SettingsSection, { ...props, t });
+				ctx.slots.inject('settings.section', () =>
+					ctx.slots.register(
+						{ name: 'settings.section', id: 'review-gate', order: 55, label: () => t('nav'), locale: NS },
+						Section,
+					),
+				);
+				// 会话头部工具栏：就在「对话 / 轨迹 / 上下文」这条标签行的右侧、对话的上方。
+				// order 取 45，排在背景任务/子 agent 那组图标之前，位置稳定不跳。
+				ctx.slots.inject('conversation.session.header.utilities', () =>
+					ctx.slots.register(
+						{ name: 'conversation.session.header.utilities', id: 'review-gate-entry', order: 45, label: () => t('nav'), locale: NS },
+						GateEntry,
+					),
+				);
+			},
+		};
+	},
+});
