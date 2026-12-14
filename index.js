@@ -360,6 +360,24 @@ function looksLikeReport(parsed) {
 }
 
 /**
+ * 这一轮失败时给用户看的那句话。
+ *
+ * 以前不管什么原因都写「没解析出结论 JSON」，于是「审查员被中止」「输出被截断」
+ * 「审查员拒答」全被指向提示词，排障方向是错的。这里按 stopReason 分支，
+ * 只有真的正常结束却没吐 JSON 时才提 {{reportContract}}。
+ */
+function roundErrorText({ verdict, stopReason, reportChars, reportFile }) {
+	const chars = Array.isArray(reportChars) ? reportChars.join('/') : String(reportChars ?? 0);
+	const saved = reportFile ? `；原文已存到 ${reportFile}` : '';
+	if (stopReason === 'aborted') return `审查员在给出结论前被结束（aborted），本轮报告不完整${saved}。这批改动保留，下次空闲自动重试。`;
+	if (stopReason === 'max-tokens') return `审查员输出被截断（max-tokens），没拿到完整结论${saved}。可以在设置里调大单轮输出上限，或换上下文更大的模型。`;
+	if (stopReason === 'refusal') return `审查员拒绝了本次审查（refusal）${saved}。请检查提示词是否被模型判成了不当请求。`;
+	if (verdict === 'unparsed') return `审查报告已返回（${chars} 字符），但没解析出结论 JSON${saved}。请查看原文，并确认提示词包含 {{reportContract}}。`;
+	if (verdict === 'unknown') return `审查员没有返回任何内容（stopReason: ${stopReason}）${saved}。这批改动保留，下次空闲自动重试。`;
+	return undefined;
+}
+
+/**
  * 从审查员输出里抠出结论 JSON。
  *
  * 报告正文（`detail` / `suggestion`）经常内嵌 ``` 代码片段，这些片段会把「最后一对围栏」
@@ -1202,7 +1220,17 @@ function createEngine(ctx) {
 			throw new Error(`没有可用的审查模型（${detail}）。自动选择会跟随本会话模型；也可以在「设置 → 交付前审查」里手动选模型。`);
 		}
 
-		const selected = [...gate.dirty].slice(0, MAX_PROMPT_FILES);
+		// 复审要把上一轮审过的文件一起带上：主 agent 常常只改其中一个文件，
+		// 另一个文件里没修的问题、以及改 A 时连带引入的问题，不重新读就会漏。
+		const pool = new Map();
+		for (const file of gate.dirty) pool.set(pathKey(gate, file), file);
+		if (isRecheck) {
+			for (const file of gate.scope ?? []) {
+				const key = pathKey(gate, file);
+				if (!pool.has(key)) pool.set(key, file);
+			}
+		}
+		const selected = [...pool.values()].slice(0, MAX_PROMPT_FILES);
 		const files = selected.map((file) => file.replaceAll('\\', '/'));
 		if (gate.dirty.size > selected.length) {
 			pushLog(`本轮只送审 ${selected.length} 个文件，还有 ${gate.dirty.size - selected.length} 个留到下一轮`);
@@ -1210,7 +1238,7 @@ function createEngine(ctx) {
 		const reviewId = `rg-${round}-${Math.random().toString(36).slice(2, 7)}`;
 		// 只有真正进了提示词的文件才算「审过」，剩下的留在 dirty 里等下一轮，
 		// 否则超过 MAX_PROMPT_FILES 的部分会被静默标成已审、永远没人看。
-		const reviewedDirty = new Set(selected);
+		const reviewedDirty = new Set(selected.filter((file) => gate.dirty.has(file)));
 		const controller = new AbortController();
 		inflight.set(gate.rootSessionId, { controller, reviewId });
 		gate.phase = 'reviewing';
@@ -1283,7 +1311,9 @@ function createEngine(ctx) {
 			let stopReason = 'completed';
 			let parsedCount = 0;
 			for (const [index, result] of results.entries()) {
-				if (result?.stopReason && result.stopReason !== 'completed') stopReason = result.stopReason;
+				// 取第一个非 completed 的原因：团队模式下「一个被中止 + 一个正常」，
+				// 不能因为循环顺序把真实原因冲掉。
+				if (result?.stopReason && result.stopReason !== 'completed' && stopReason === 'completed') stopReason = result.stopReason;
 				const parsed = extractJsonBlock(reports[index]);
 				if (parsed) parsedCount += 1;
 				const list = normalizeFindings(parsed?.findings);
@@ -1342,7 +1372,9 @@ function createEngine(ctx) {
 				pushLog(`第 ${round} 轮报告无法解析成结论（原文 ${reports.map((report) => report.length).join('/')} 字符）${reportFile ? `，已存到 ${reportFile}` : ''}，已阻止放行`);
 			}
 
-			gate.failStreak = 0;
+			// 注意：这里**不能**清 failStreak。finalizeRound 的失败分支要拿它累加，
+			// 之前在这里清零，导致「模型持续不吐 JSON」这条最常见的失败路径永远停在 1，
+			// 连续失败暂停（>= 3）形同虚设。成功分支里会自己清零。
 			finalizeRound(gate, {
 				id: reviewId,
 				round,
@@ -1353,10 +1385,14 @@ function createEngine(ctx) {
 				counts,
 				verdict,
 				findings,
-				stopReason: verdict === 'unparsed' ? 'error' : stopReason,
-				error: verdict === 'unparsed'
-					? `审查报告已返回（${reports.map((report) => report.length).join('/')} 字符），但没解析出结论 JSON${reportFile ? `；原文已存到 ${reportFile}` : ''}。请查看原文，并确认提示词包含 {{reportContract}}。`
-					: undefined,
+				// 保留真实原因（aborted / max-tokens / refusal …），否则记录里连线索都不剩。
+				stopReason: verdict === 'unparsed' && stopReason === 'completed' ? 'error' : stopReason,
+				error: roundErrorText({
+					verdict,
+					stopReason: verdict === 'unparsed' && stopReason === 'completed' ? 'error' : stopReason,
+					reportChars: reports.map((report) => report.length),
+					reportFile,
+				}),
 				durationMs: now() - startedAt,
 				reports,
 				at: startedAt,
@@ -1622,8 +1658,19 @@ function createEngine(ctx) {
 					stopReason: record.stopReason,
 					error: record.error,
 					durationMs: record.durationMs,
-					findings: record.findings,
-					reportChars: record.reports?.map((text) => text.length) ?? [],
+					// 历史轮次的 findings 只投影展示要用的字段：detail/suggestion 各可达 2000 字符，
+					// 8 轮 × 120 条 × 两个字段会让 1.5 秒一次的轮询变成数 MB 的载荷。
+					findings: (record.findings ?? []).map((item) => ({
+						id: item.id,
+						severity: item.severity,
+						status: item.status,
+						file: item.file,
+						line: item.line,
+						title: item.title,
+					})),
+					// 插件重载后 record.reports 会被清空（serializeGate 只留字符数），
+					// 这时再输出 reportChars 会让 UI 显示「查看原文」却点不出内容。
+					reportChars: record.reports?.length ? record.reports.map((text) => text.length) : [],
 				})),
 			})),
 		};

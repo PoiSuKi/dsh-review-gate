@@ -212,7 +212,19 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.12（当前交付版）
+### 0.1.13（当前交付版）
+
+- **P1：连续失败计数真的会累加了**。`dispatch()` 在调用 `finalizeRound` 之前先执行 `gate.failStreak = 0`，而失败分支里紧接着 `+1` —— 于是「模型持续不吐 JSON」这条最常见的失败路径永远停在 1，`failStreak >= 3` 的自动暂停从来没生效过，每轮空闲都会重烧一次（单轮最长 20 分钟，团队模式 ×3）。现在删掉这行，清零只发生在成功分支。
+- **失败原因不再一律甩锅给提示词**：`roundErrorText()` 按 `stopReason` 分支 —— `aborted`「审查员在给出结论前被结束」、`max-tokens`「输出被截断，可调大上限或换更大上下文的模型」、`refusal`「审查员拒绝了本次审查」；只有正常结束却没吐 JSON 时才提示 `{{reportContract}}`。记录里的 `stopReason` 也保留真实值，不再被改写成 `'error'`。团队模式下取第一个非 `completed` 的原因，避免被后一个正常结束的审查员冲掉。
+- **复审把上一轮审过的文件一起带上**：`gate.dirty` 只含本次新写的文件，主 agent 只改 A 时 B 会从 `{{files}}` 里消失，B 里的旧问题只能靠旧清单兜底。现在 `isRecheck` 时把 `gate.scope` 并入送审清单（按 `pathKey` 去重后再截断），`reviewedDirty` 仍只算真正脏的那些。
+- **`save()` 有返回值了**：「最多复审」输入框的「服务端钳制后回写」之前是死代码（`saved` 永远 `undefined`），现在成功返回 `data`、失败返回 `null`，输入 10 会回显 6。
+- **`/state` 载荷瘦身 + 折叠降频**：历史轮次的 `findings` 只投影 `id/severity/status/file/line/title`（`detail`/`suggestion` 各可达 2000 字符，8 轮 × 120 条会让 1.5 秒一次的轮询变成数 MB）；头部入口在浮层关闭时把间隔放宽到 6 秒，展开才 1.5 秒。
+- **重载后不再显示点不开的「查看原文」**：`reportChars` 只在内存里真有报告时输出，否则为空数组，`ReportPeek` 自然隐藏。
+- **纯函数有了回归测试**：`test/parse.test.mjs`（`node:test`）覆盖 `extractJsonBlock`（内嵌代码围栏 / 裸 JSON / 数组 / 半截对象）、`parseBlockOn`（未设置 / 空串 / 单等级 / 顺序）、`isCodeFile`（代码与文档各 6 例）、`extractPatchPaths`（增删改 + `*** Move to:`）、`roundErrorText`（aborted / max-tokens / refusal / unparsed / unknown）；`package.json` 增加 `check` 与 `test` 脚本。测试按源码文本切片求值，**不 import** `index.js`（它只能在 profile 的解析链里加载）。
+- 说明：仓库根目录里那个 `review-gate.journal.jsonl` 是 0.1.10 之前写进插件目录的遗留文件；0.1.10 起流水账与状态统一落在 `%DSH_HOME%`/`%USERPROFILE%\.dsh\review-gate`，看「新版本是否生效」请看宿主日志里的 `Plugin enable … applied` 与那里新出现的 `apply` 行。
+- 主要 UI 文案（卡片标题、按钮、浮层）已接 `ctx.locale`；设置页里的长段说明仍是中文。
+
+### 0.1.12
 
 - **修掉「报告明明是好的，却判成 unparsed」**：`extractJsonBlock()` 旧实现取「最后一对 ``` 之间的文本」，而审查报告的 `detail`/`suggestion` 里常内嵌 ```js 片段——那个围栏成了新的「最后一块」起点，切出来是半截 JSON，`JSON.parse` 必失败。现在收集所有候选起点（每个围栏正文起点 + 每个 `{`），**从后往前**逐个括号配平 + 解析 + 形状校验（对象、非数组、含 `findings`/`verdict`），最多试 600 个起点。
 - **解析失败时原文落盘**：`<数据目录>/reports/<reviewId>.txt`（每位审查员一段），错误文案直接给出路径，不用再去翻会话日志。

@@ -471,9 +471,11 @@ window.__ModuleLoader__.load({
 			const [open, setOpen] = React.useState(false);
 			const [busy, setBusy] = React.useState(false);
 			const [notice, setNotice] = React.useState('');
+			// 折叠状态下 1.5 秒一次全量轮询太浪费（响应里有待审清单和历史轮次），
+			// 展开时才是「实时刷新」的必要代价。
 			const { data, error } = usePoll(
 				() => request(`/api/review-gate/state${sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ''}`),
-				1500,
+				open ? 1500 : 6000,
 			);
 			const gate = Array.isArray(data?.gates) ? data.gates[0] : undefined;
 			const phase = gate?.phase ?? 'idle';
@@ -564,6 +566,7 @@ window.__ModuleLoader__.load({
 		/** 设置页整页。 */
 		function SettingsSection(props) {
 			const t = props?.t ?? ((key) => key);
+			const tx = t;
 			const [settings, setSettings] = React.useState(null);
 			const [error, setError] = React.useState('');
 			const [notice, setNotice] = React.useState('');
@@ -634,8 +637,12 @@ window.__ModuleLoader__.load({
 					setSettings(data);
 					if (patch.prompt !== undefined) setDraft(data?.values?.prompt ?? '');
 					setNotice(note ?? '已保存');
+					// 返回给调用方：服务端会把 maxRounds 之类钳到合法区间，
+					// 输入框要能用返回值回写，否则界面显示 10、实际生效 6。
+					return data;
 				} catch (error2) {
 					setError(error2?.message ?? String(error2));
+					return null;
 				} finally {
 					setBusy(false);
 				}
@@ -683,7 +690,7 @@ window.__ModuleLoader__.load({
 				h(
 					'div',
 					{ style: card },
-					h('div', { style: { fontWeight: 600 } }, '开关'),
+					h('div', { style: { fontWeight: 600 } }, tx('cardSwitch')),
 					h(
 						'label',
 						{ style: { ...row, cursor: 'pointer' } },
@@ -710,11 +717,11 @@ window.__ModuleLoader__.load({
 				h(
 					'div',
 					{ style: card },
-					h('div', { style: { fontWeight: 600 } }, '触发条件'),
+					h('div', { style: { fontWeight: 600 } }, tx('cardTrigger')),
 					h(
 						'div',
 						{ style: row },
-						h('span', { style: labelStyle }, '触发范围'),
+						h('span', { style: labelStyle }, tx('labelTriggerScope')),
 						h(
 							'select',
 							{
@@ -732,7 +739,7 @@ window.__ModuleLoader__.load({
 					h(
 						'div',
 						{ style: row },
-						h('span', { style: labelStyle }, '审查范围'),
+						h('span', { style: labelStyle }, tx('labelReviewScope')),
 						h(
 							'select',
 							{
@@ -763,7 +770,7 @@ window.__ModuleLoader__.load({
 				h(
 					'div',
 					{ style: card },
-					h('div', { style: { fontWeight: 600 } }, '审查模型'),
+					h('div', { style: { fontWeight: 600 } }, tx('cardModel')),
 					h(
 						'div',
 						{ style: row },
@@ -830,7 +837,7 @@ window.__ModuleLoader__.load({
 				h(
 					'div',
 					{ style: card },
-					h('div', { style: { fontWeight: 600 } }, '闸门规则'),
+					h('div', { style: { fontWeight: 600 } }, tx('cardRules')),
 					h(
 						'div',
 						{ style: row },
@@ -858,7 +865,7 @@ window.__ModuleLoader__.load({
 					h(
 						'div',
 						{ style: row },
-						h('span', { style: labelStyle }, '最多复审'),
+						h('span', { style: labelStyle }, tx('labelMaxRounds')),
 						h('input', {
 							type: 'number',
 							min: 1,
@@ -929,7 +936,7 @@ window.__ModuleLoader__.load({
 					h(
 						'div',
 						{ style: row },
-						h('span', { style: { fontWeight: 600, flex: 1 } }, '审查进度'),
+						h('span', { style: { fontWeight: 600, flex: 1 } }, tx('cardProgress')),
 						h('span', { style: muted }, `每 2 秒刷新 · ${fmtTime(progress.data?.serverTime)}`),
 					),
 					progress.error && !progress.data ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `进度读取失败：${progress.error}`) : null,
@@ -971,6 +978,14 @@ window.__ModuleLoader__.load({
 			run: '立即审查',
 			reset: '重开闸门',
 			clearHistory: '清空历史问题',
+			cardSwitch: '开关',
+			cardTrigger: '触发条件',
+			cardModel: '审查模型',
+			cardRules: '闸门规则',
+			cardProgress: '审查进度',
+			labelTriggerScope: '触发范围',
+			labelReviewScope: '审查范围',
+			labelMaxRounds: '最多复审',
 			abort: '中止',
 			running: '● 进行中',
 			roundOf: '轮',
@@ -998,6 +1013,14 @@ window.__ModuleLoader__.load({
 			run: 'Review now',
 			reset: 'Reset gate',
 			clearHistory: 'clear history',
+			cardSwitch: 'Enable',
+			cardTrigger: 'Trigger',
+			cardModel: 'Review model',
+			cardRules: 'Gate rules',
+			cardProgress: 'Progress',
+			labelTriggerScope: 'Trigger scope',
+			labelReviewScope: 'Review scope',
+			labelMaxRounds: 'Max rounds',
 			abort: 'Abort',
 			running: '● running',
 			roundOf: 'round',
