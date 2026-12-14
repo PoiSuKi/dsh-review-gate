@@ -59,15 +59,15 @@ dsh-review-gate/                 ← 仓库根（同时就是插件包根）
 
 ```powershell
 # 宿主内置的插件管理器（GUI 里「插件」页同一个通道）
-plugin_manager install_bundle  target="<解压目录>\dsh-review-gate-0.1.7.tgz"
-# → {stage:"enable", enabled:true, application:"applied", bundle:"dsh-review-gate", version:"0.1.7"}
+plugin_manager install_bundle  target="<解压目录>\dsh-review-gate-<版本>.tgz"
+# → {stage:"enable", enabled:true, application:"applied", bundle:"dsh-review-gate", version:"<版本>"}
 ```
 
 **装完先看一眼是不是 Junction**：`<profile>\node_modules\dsh-review-gate` 若 `LinkType=Junction`（指回你的解压目录），说明这是链接安装，删源码目录插件就没了。换成真副本：
 
 ```powershell
 plugin_manager remove_bundle   target="dsh-review-gate"
-plugin_manager install_bundle  target="<解压目录>\dsh-review-gate-0.1.7.tgz"
+plugin_manager install_bundle  target="<解压目录>\dsh-review-gate-<版本>.tgz"
 # 复核：LinkType 应为空，index.js 与包内一致
 ```
 
@@ -212,7 +212,16 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.22（当前交付版）
+### 0.1.23（当前交付版）
+
+第 15 轮复审（verdict pass，P0 0 / P1 0 / P2 4）的修复：
+
+- **复审点名改为「id + 文件」双键**：审查员每轮都从 `P1-1` 重新编号，只比 id 会把「新问题复用了旧编号」误判成「旧问题已被提及」——既不补录成未修，也不会出现在最终清单里，那条 P1 就此消失。现在 `carriedFindings()` 用 `prev:<id>` 与 `id:<id>|<file>` 两种键判定点名。
+- **预备期中止不再计入失败**：解析模型 / 等并发空位的十几秒里点「中止」，异常冒到 `maybeDispatch` 的 catch 会被记成派遣失败并累加 `failStreak`，连点三次就提示「请换模型」。现在识别为用户动作，回到 `awaiting-fix` 并保留待审改动。
+- **补 `isWriteTool` 回归测试**：`todo_write` 曾被后缀匹配误判成写文件，`target:'memory'` 被塞进待审清单；排除名单现在有测试守着（认 9 个写文件别名 / 拒 9 个非文件工具）。
+- **发布顺序修正**：`npm pack` 改为在「推代码 → 回填清单 commit」之后执行，tgz 内的 `market-index.json` 不再指向上一版；README 里的安装示例改用 `<版本>` 占位符，不会再出现写着 0.1.7 的过期货。
+
+### 0.1.22
 
 第 14 轮复审（verdict **pass**，P0 0 / P1 0 / P2 2，上一轮 9 条全部 fixed）后的收尾：
 

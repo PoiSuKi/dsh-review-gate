@@ -124,6 +124,8 @@ const names = [
 	'pathKey',
 	'keepOnHydrate',
 	'mergeVerdict',
+	'carriedFindings',
+	'isWriteTool',
 ];
 const prelude = [
 	'SEVERITIES',
@@ -135,13 +137,20 @@ const prelude = [
 	'PATCH_TEXT_KEYS',
 	'INLINE_PATH_PATTERN',
 	'clampInt',
+	'WRITE_TOOLS',
+	'NOT_FILE_TOOLS',
 ]
 	.map((name) => `${slice(SOURCE, name)};`)
 	.join('\n');
+// UNVERIFIED_PREFIX 是纯字面量：slice() 对「等号右边没有括号」的 const 会走表达式分支
+// 取巧失败（search 返回 -1），把后面整段代码一起切进来，导致 SEVERITIES 重复声明。
+// 手写一份等价常量即可，测试关心的只是前缀文案本身。
+const UNVERIFIED_PREFIX = '复审报告未提及该条，按未修处理。';
 const body = names.map((name) => slice(SOURCE, name)).join('\n');
+const preludeText = `${prelude}\nconst UNVERIFIED_PREFIX = ${JSON.stringify(UNVERIFIED_PREFIX)};`;
 // isCodeFile 用到 `basename`，切片求值时补一个等价实现（只做路径最后一段）。
 const basename = (value) => String(value).replaceAll('\\', '/').split('/').filter(Boolean).pop() ?? '';
-const scope = new Function('basename', `${prelude}\n${body}\nreturn { ${names.join(', ')} };`)(basename);
+const scope = new Function('basename', `${preludeText}\n${body}\nreturn { ${names.join(', ')} };`)(basename);
 const {
 	extractJsonBlock,
 	parseBlockOn,
@@ -154,6 +163,8 @@ const {
 	pathKey,
 	keepOnHydrate,
 	mergeVerdict,
+	carriedFindings,
+	isWriteTool,
 } = scope;
 
 const FENCE = String.fromCharCode(96, 96, 96);
@@ -308,4 +319,37 @@ test('mergeVerdict：结论只由计数推导，团队报告不互相覆盖', ()
 	assert.deepEqual(mergeVerdict({ parsedOk: true, openCount: 0, blockingCount: 0, anyFail: false }), { verdict: 'pass', nonBlockingOnly: false });
 	// 一份都解析不出来：宁可判不可解析，也不能放行。
 	assert.deepEqual(mergeVerdict({ parsedOk: false, openCount: 0, blockingCount: 0, anyFail: false }), { verdict: 'unparsed', nonBlockingOnly: false });
+});
+
+test('carriedFindings：编号被复用时旧问题仍要补录', () => {
+	const previous = [
+		{ id: 'P1-2', severity: 'P1', file: 'b.ts', title: '旧问题', detail: 'd', status: 'open' },
+		{ id: 'P2-1', severity: 'P2', file: 'z.ts', title: '已修', status: 'fixed' },
+	];
+	// 审查员漏了 b.ts 那条，却把一个新问题也编成 P1-2（c.ts）且不带 previous：
+	// 只按 id 比对会认为「点到了」，旧问题被静默丢弃 —— 那是一条 P1。
+	const reused = carriedFindings(previous, [{ id: 'P1-2', severity: 'P1', file: 'c.ts', title: '新问题' }]);
+	assert.equal(reused.length, 1);
+	assert.equal(reused[0].file, 'b.ts');
+	assert.equal(reused[0].status, 'unverified');
+	assert.ok(reused[0].detail.startsWith('复审报告未提及该条，按未修处理。'));
+	// 同 id 同 file 才算点名；显式 previous 也算。
+	assert.equal(carriedFindings(previous, [{ id: 'P1-2', severity: 'P1', file: 'b.ts', title: '旧问题' }]).length, 0);
+	assert.equal(carriedFindings(previous, [{ id: 'P1-9', previous: 'P1-2', severity: 'P1', file: 'b.ts', title: '旧问题' }]).length, 0);
+	// 已修的不再补录；重复补录不会叠加前缀。
+	const once = carriedFindings(previous, []);
+	assert.equal(once.length, 1);
+	const twice = carriedFindings(once, []);
+	assert.equal(twice[0].detail.match(/复审报告未提及该条/gu).length, 1);
+});
+
+test('isWriteTool：写文件判定认别名，不把 todo_write / 浏览器输入当写文件', () => {
+	for (const name of ['apply_patch', 'dsh_apply_patch', 'patch', 'write', 'write_file', 'edit', 'edit_file', 'multi_edit', 'create_file']) {
+		assert.equal(isWriteTool(name), true, name);
+	}
+	// 真实回归：todo_write 曾被 `_(?:write|edit|patch)$` 后缀匹配当成写文件，
+	// `target:'memory'` 被塞进待审清单。排除名单是唯一防线，必须有测试守着。
+	for (const name of ['todo_write', 'todo_read', 'schedule_edit', 'schedule_create', 'memory_write', 'read_file', 'browser_type', 'bash', 'read']) {
+		assert.equal(isWriteTool(name), false, name);
+	}
 });

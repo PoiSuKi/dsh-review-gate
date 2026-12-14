@@ -573,6 +573,31 @@ function mergeVerdict({ parsedOk, openCount, blockingCount, anyFail }) {
 }
 
 /**
+ * 复审核对：上一轮哪些问题这一轮没被点名。
+ * 「点名」不能只比对 id —— 审查员每轮从 P1-1 重新编号是常见行为，编号一旦被新问题
+ * 复用，旧问题会被当成「已提到」静默丢弃：既不补录成 unverified，也没标 fixed，
+ * 成功分支又用 record.findings 整体覆盖清单，那条 P1 就这么消失了。
+ * 所以 id 必须与 file 一起对上（或显式带 previous）才算点名。
+ */
+function carriedFindings(previous, findings) {
+	const mentioned = new Set();
+	for (const item of findings) {
+		if (item.previous) mentioned.add(`prev:${item.previous}`);
+		if (item.id) mentioned.add(`id:${item.id}|${item.file ?? ''}`);
+	}
+	const carried = [];
+	for (const old of previous ?? []) {
+		if (old.status === 'fixed') continue;
+		if (mentioned.has(`prev:${old.id}`)) continue;
+		if (mentioned.has(`id:${old.id}|${old.file ?? ''}`)) continue;
+		// 每轮都没提到时不能反复前缀，否则设置页那条 detail 会越长越长。
+		const detail = old.detail?.startsWith(UNVERIFIED_PREFIX) ? old.detail : `${UNVERIFIED_PREFIX}${old.detail ?? ''}`.trim();
+		carried.push({ ...old, status: 'unverified', detail });
+	}
+	return carried;
+}
+
+/**
  * 「只审代码」的扩展名白名单：前端 + 后端 + 系统/脚本/配置，覆盖近乎所有语言。
  * 文档（.md/.docx/.pdf/.pptx/.xlsx）、图片、音视频、压缩包、产物与锁文件都不在这里，
  * 因此 README / Word / 设计稿这类「无关紧要的写文件」不会触发审查。
@@ -1543,21 +1568,12 @@ function createEngine(ctx) {
 			}
 			// 复审要核对上一轮：报告里没提到的旧问题不能当成已修 —— 小模型漏条很常见，
 			// 漏一条就等于悄悄放行一条没修的问题。
-			let carried = 0;
+			let carriedList = [];
 			if (isRecheck && gate.findings.length > 0) {
-				const mentioned = new Set();
-				for (const item of findings) {
-					if (item.id) mentioned.add(String(item.id));
-					if (item.previous) mentioned.add(String(item.previous));
-				}
-				for (const old of gate.findings) {
-					if (old.status === 'fixed' || mentioned.has(String(old.id))) continue;
-					// 每轮都没提到时不能反复前缀，否则设置页那条 detail 会越长越长。
-					const detail = old.detail?.startsWith(UNVERIFIED_PREFIX) ? old.detail : `${UNVERIFIED_PREFIX}${old.detail ?? ''}`.trim();
-					findings.push({ ...old, status: 'unverified', detail });
-					carried += 1;
-				}
+				carriedList = carriedFindings(gate.findings, findings);
+				findings.push(...carriedList);
 			}
+			const carried = carriedList.length;
 			const counts = countOpen(findings);
 			// 解析失败绝不放行：宁可把这一轮标成 unparsed 让人去看原文，也不能把一份
 			// 满是 P0 的报告当成「通过」。
@@ -1745,6 +1761,17 @@ function createEngine(ctx) {
 		if (gate.dirty.size === 0 && gate.findings.length === 0 && !options.force) return;
 		void dispatch(gate, options).catch((error) => {
 			const message = error?.message ?? String(error);
+			// 预备期（解析模型 / 等并发空位）里用户点中止，异常会冒到这里。那是用户动作，
+			// 不是模型失败：算进 failStreak 会连点三次就冒「连续失败 3 次，请换模型」，
+			// 把排障方向带偏。
+			const abortedByUser = gate.holdUntilManual === true || /被中止|用户中止/u.test(message);
+			if (abortedByUser) {
+				gate.phase = gate.dirty.size > 0 ? 'awaiting-fix' : 'idle';
+				gate.lastError = undefined;
+				touch(gate);
+				pushLog('审查在准备阶段被用户中止，待审改动保留（需要时手动「立即审查」）');
+				return;
+			}
 			gate.phase = 'failed';
 			gate.lastError = message;
 			// 派遣前的失败（没有可用模型 / 找不到 agent / provider 起不来）走的是这条
