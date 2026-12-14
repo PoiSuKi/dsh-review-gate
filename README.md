@@ -212,7 +212,17 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.19（当前交付版）
+### 0.1.20（当前交付版）
+
+第 12 轮复审（只读，P0 0 / P1 0 / P2 4，全部为上一轮修复的残留）之后的收尾：
+
+- **P2：`partial` 只加在了 `isRecheck` 上，提示词仍然把半份清单当复审上下文**：`renderPrompt` 只看 `previousFindings.length`，于是「上一轮报告已经由主 agent 修改过」照样拼进去。现在按 `isRecheck` 决定传不传，且 `gate.partial` 只在真的把半份 findings 留在闸门上时置位（正常复审轮超时不再被降级成首轮），`serializeGate` 一起落盘，重载后不再丢。
+- **P2：预备期点「中止」只掐掉这一次**：`handleAbort` 的 `pending` 分支原先只登记 `pendingAbort`，本轮以 failed 收尾后下一次空闲立刻重派。现在同步置 `holdUntilManual` 并回传 `holdUntilManual: true`，与 `inflight` 分支行为一致。
+- **P2：补录的非阻断旧问题把结论改回 fail**：只勾 P0/P1 时，一条未点名的 P2 会让记录显示 fail、徽章显示已放行，日志还写着「已计入阻断判定」。现在只在补录条目含阻断等级时改结论，日志按实际情况分两种写法；`stateFor` 的轮次投影补 `nonBlockingOnly` / `carried`。
+- **P2：派遣抛错后一律被记成「用户中止」**：catch 里先 `controller.abort(error)` 再读 `signal.aborted`，恒为真，provider 拒绝模型这类真实原因被丢弃。改为先记 `abortedBefore` 再决定是否 abort，记录与文案回归真实原因。
+- 测试：`node --test` 9/9；`node --check` 两个文件通过。
+
+### 0.1.19
 
 第 11 轮复审（P0 0 / P1 1 / P2 8）之后的修复：
 

@@ -187,6 +187,9 @@ const MAX_PROMPT_FILES = 40;
 /** 单轮审查超时。 */
 const REVIEW_TIMEOUT_MS = 20 * 60 * 1000;
 
+/** 复审时「报告没点名」的补录前缀；判定补录条目是否阻断也要用它认人。 */
+const UNVERIFIED_PREFIX = '复审报告未提及该条，按未修处理。';
+
 /** 容量不足时的退避。 */
 const CAPACITY_WAIT_MS = 2500;
 const CAPACITY_MAX_WAIT_MS = 90 * 1000;
@@ -949,6 +952,9 @@ function createEngine(ctx) {
 		lastError: gate.lastError,
 		blockedNotified: gate.blockedNotified,
 		holdUntilManual: gate.holdUntilManual,
+		// 半份报告留下的「这批 findings 主 agent 还没改」标记必须一起落盘：
+		// 重载后丢了它，下一轮会重新判成复审，把还没修的问题当成改过的。
+		partial: gate.partial === true,
 		createdAt: gate.createdAt,
 		updatedAt: gate.updatedAt,
 		// 只留最近几轮：报告全文（reports）不进状态文件，几万字一份，重载后靠 UI 按需取。
@@ -1228,10 +1234,11 @@ function createEngine(ctx) {
 			if (gate.findings.length === 0 && (record.findings?.length ?? 0) > 0) {
 				gate.findings = record.findings;
 				gate.counts = record.counts;
+				// 只有「真的把半份清单留在闸门上」才需要这个标记：正常的第 2 轮复审若超时，
+				// 上一轮的清单是**审过、改过**的，第 3 轮仍该按复审审（还要补录没点名的条目）。
+				// 之前无条件置位，把这种情况也降级成了首轮。
+				gate.partial = true;
 			}
-			// 这批 findings 来自「半份报告」，主 agent 一行都还没改。下一轮必须按**首轮**审，
-			// 否则提示词会声称「上一轮报告已经改过」，还可能被审查员把条目顺手标成 fixed。
-			gate.partial = true;
 			// 连续失败计数：模型持续不吐 JSON / 持续超时时不能每轮空闲都重烧一次。
 			gate.failStreak = (gate.failStreak ?? 0) + 1;
 			gate.attemptedRound = record.round;
@@ -1382,7 +1389,9 @@ function createEngine(ctx) {
 					template: prefs.prompt,
 					reviewId: teamCount > 1 ? `${reviewId}-${index + 1}` : reviewId,
 					round,
-					previousFindings: gate.findings,
+					// 半份报告（partial）时不能把清单塞进提示词：renderPrompt 只看数组长度，
+					// 会据此拼上「上一轮报告已经由主 agent 修改过」，而主 agent 一行都没改。
+					previousFindings: isRecheck ? gate.findings : [],
 					cwd: gate.cwd,
 					files,
 					focus: teamCount > 1 ? TEAM_FOCUS[index] : '',
@@ -1453,8 +1462,7 @@ function createEngine(ctx) {
 				for (const old of gate.findings) {
 					if (old.status === 'fixed' || mentioned.has(String(old.id))) continue;
 					// 每轮都没提到时不能反复前缀，否则设置页那条 detail 会越长越长。
-					const prefix = '复审报告未提及该条，按未修处理。';
-					const detail = old.detail?.startsWith(prefix) ? old.detail : `${prefix}${old.detail ?? ''}`.trim();
+					const detail = old.detail?.startsWith(UNVERIFIED_PREFIX) ? old.detail : `${UNVERIFIED_PREFIX}${old.detail ?? ''}`.trim();
 					findings.push({ ...old, status: 'unverified', detail });
 					carried += 1;
 				}
@@ -1496,9 +1504,17 @@ function createEngine(ctx) {
 			// 补录的「未核对」条目会决定 awaiting-fix / blocked，可主 agent 收到的是审查员原文
 			// （可能写着 verdict:pass 且不含这些条目）。两边不一致就会「报告说通过、闸门说没修完」，
 			// 所以这里把结论改回 fail，并把补录条数记进记录供 UI 标注。
+			// 但只有**阻断等级**的补录才该改结论：把一条 P2 补录成 fail，会让记录显示 fail、
+			// 闸门显示已放行，日志还声称「已计入阻断判定」——实际一条都没计入。
+			const carriedBlocking = findings.some((item) => item.status === 'unverified'
+				&& String(item.detail ?? '').startsWith(UNVERIFIED_PREFIX)
+				&& (gate.blockOn ?? ['P0', 'P1']).includes(item.severity));
 			if (carried > 0 && verdict !== 'unparsed') {
-				if (verdict === 'pass') verdict = 'fail';
-				pushLog(`复审报告里有 ${carried} 条上一轮问题没被点名，按未修处理（已计入阻断判定）`);
+				if (carriedBlocking && verdict === 'pass') verdict = 'fail';
+				pushLog(
+					`复审报告里有 ${carried} 条上一轮问题没被点名，按未修处理`
+						+ (carriedBlocking ? '（已计入阻断判定）' : '（均属不阻断等级）'),
+				);
 			}
 			if (verdict === 'unparsed') {
 				reportFile = saveReport(reviewId, reports);
@@ -1535,10 +1551,14 @@ function createEngine(ctx) {
 			});
 		} catch (error) {
 			const message = error?.message ?? String(error);
+			// 先记下「抛错之前是不是已经中止」，再决定要不要 abort：下面要主动 abort 一次，
+			// 之后再看 `signal.aborted` 就恒为真，`startActivation` 抛出的真实原因
+			// （provider 不认这个模型 / 模型不可用）会被记成「用户中止」，排障方向全错。
+			const abortedBefore = controller.signal.aborted;
 			// 派遣中途抛错（并发被拒 / provider 起不来）时，已经派出去的审查员必须一起收掉，
 			// 否则它们会跑到自然结束，还以 delivery:'parent' 把报告投给主 agent，
 			// 而 inflight 已经清空，下一次空闲还能再派一批 —— 并发被白烧一倍。
-			if (!controller.signal.aborted) controller.abort(error);
+			if (!abortedBefore) controller.abort(error);
 			// 这条路径再也不会 await 它们的 result 了：接一手，避免中止让 result reject 时
 			// 冒成进程级 unhandledRejection。
 			void Promise.allSettled(activations.map((activation) => Promise.resolve(activation.result)));
@@ -1556,7 +1576,7 @@ function createEngine(ctx) {
 			// 旧代码一律记 stopReason:'error'，于是「用户中止」「审查超时」都被显示成
 			// 「失败（error）」，roundErrorText 里那两段文案永远走不到。这里按 reason 还原。
 			const reasonText = String(controller.signal.reason?.message ?? message);
-			const failedReason = /超时/u.test(reasonText) ? 'timeout' : controller.signal.aborted ? 'aborted' : 'error';
+			const failedReason = /超时/u.test(reasonText) ? 'timeout' : abortedBefore ? 'aborted' : 'error';
 			finalizeRound(gate, {
 				id: reviewId,
 				round,
@@ -1860,6 +1880,10 @@ function createEngine(ctx) {
 					model: record.model,
 					counts: record.counts,
 					verdict: record.verdict,
+					// 「判了 fail 但问题全在不阻断等级」与「复审补录了几条未核对」，前端要看得到：
+					// 否则历史轮次显示 fail、徽章显示已放行，用户无从判断谁对。
+					nonBlockingOnly: record.nonBlockingOnly === true,
+					carried: record.carried ?? 0,
 					stopReason: record.stopReason,
 					error: record.error,
 					durationMs: record.durationMs,
@@ -2054,8 +2078,14 @@ function createEngine(ctx) {
 			// 用户看到的是「点了没反应」，而预备期最长有 90 秒。
 			if (pending.has(rootSessionId)) {
 				pendingAbort.add(rootSessionId);
+				// 中止必须「停住」，不能只掐掉这一次：否则本轮以 failed 收尾、dirty 保留，
+				// 下一次空闲会立刻重派，用户看到的是「失败」徽章和又一次派遣，
+				// 得再点一次中止才真停下。与 inflight 分支保持一致。
+				const preparing = gateOf(rootSessionId);
+				preparing.holdUntilManual = true;
+				touch(preparing);
 				pushLog('已登记中止：本轮还在准备阶段，解析完模型就会退出');
-				return Response.json({ ok: true, rootSessionId, stage: 'preparing', pending: true });
+				return Response.json({ ok: true, rootSessionId, stage: 'preparing', pending: true, holdUntilManual: true });
 			}
 			return Response.json({ ok: false, error: '这个会话没有进行中的审查。' }, { status: 404 });
 		}
