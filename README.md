@@ -212,7 +212,32 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.34（当前交付版）
+### 0.1.35（当前交付版）
+
+这一版按第 23 轮审查报告修了 1 条 P1 与 9 条 P2，其余 4 条按「不影响功能、只动注释与一次性脚本」的理由明确不修（见末节）。
+
+- **P1-1** `en` 词典里 `updated` 与 `chars` 的值与键相同，宿主取词包装把「值 === 键」当成缺词条回退到中文，英文界面会显示「更新 12:00:01」「（1234 字符）」。改成 `updated at` / `characters`，并在 `test/i18n.test.mjs` 里对 zh、en 都断言「值不能等于键」。
+- **P2-1** 浮层里的「立即审查 / 重开闸门」按钮在请求进行中不禁用，连点两次会撞上宿主 409，用户以为第一次点失败。`GateModal` 现在接收 `running` 并禁用底部按钮。
+- **P2-2** 浮层与设置页的进度区改成三态：无数据且无错误显示「加载中…」，有错误无数据显示错误，有错误有旧数据复用「刷新失败，下面是上一次成功读取的结果」；只有拿到数据且为空才渲染空态。
+- **P2-3** `/api/review-gate/state` 的 findings 投影补上 `suggestion`（截 300 字符），落盘用的 `slimFinding` 也保留同一字段 —— 否则界面上「建议：…」那一行永远渲染不出来。
+- **P2-4** 删掉 `en` 里重复的 `savedReviewScope`；`test/i18n.test.mjs` 新增「无重复键」用例（回源码文本里数键名，`new Function` 求值会把重复键静默合并），并补上标题承诺的占位符检查与 `typeof === 'string'` 断言。
+- **P2-6** 推理等级、`verdict`、`stopReason` 不再把英文枚举直接印到中文界面：新增 `effortLabel` / `verdictLabel` / `stopLabel` 与 `effort.*`、`verdict.*`、`stop.*` 两组词条，卡片模型行与历史轮次共用。
+- **P2-7** 问题详情与建议加 `whiteSpace: pre-wrap`：审查员分段写的「现象与触发路径」以前被压成一整段。
+- **P2-8** 浮层的 `notice` / 读取失败 / 过期数据提示，以及设置页的错误与提示，补 `role="alert"` / `role="status"` + `aria-live`。
+- **P2-9** 卡片上的「重开闸门」补上「（清空历史问题）」与二次确认，与浮层底部文案一致。
+- **P2-11** 删掉与 `keyNear` 功能重复的 `nearKey`；解析主循环只走基于 `keyHits` 的预筛。
+- **P2-13** 测试补 `parseTriggerScope` / `parseReviewScope`（非法值回落、合法值原样返回）；`slimFinding` 在 `createEngine` 闭包里，文本切片取不到，记为已知缺口。
+
+明确不修的四条（评估后认为收益低于维护成本）：
+
+- **P2-5** `_probe/fix-i18n-zh.cjs` 是一次性改写脚本，不在插件包内（`package.json` 的 `files` 不含它），职责已由 `test/i18n.test.mjs` 的「引用的键都在词典里」接管。保留在仓库外的 `_probe/` 里便于复现历史操作。
+- **P2-10** 注释位置与一个死分支：死分支（`isWriteTool` 里多余的 `WRITE_TOOLS.has(name)`）已删；剩下的 JSDoc 位置问题零行为影响，改动会稀释 diff 的可审查性。
+- **P2-12** 两处缩进残留：`textarea` 的 `aria-label` 已对齐，`abortFromSettings` 那段整体缩进不影响语法与运行。
+- **P2-5 相关**：`node --test test/` 在 Node 22+ 会把目录当模块入口报 `MODULE_NOT_FOUND`，`package.json` 的 `test` 脚本本来就写了两个文件名，未改。
+
+验证：`node --check index.js`、`node --check client.js` 通过；`node --test test/parse.test.mjs test/i18n.test.mjs` **29/29**；`node ../_probe/fix-i18n-zh.cjs --dry-run` 输出 `to add: 0`。
+
+### 0.1.34
 
 第 22 轮复审（3 个独立审查员并行：逻辑 / 安全与性能 / UI 与可维护性）报出 18 条 P2，
 全部修完。

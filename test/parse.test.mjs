@@ -117,6 +117,8 @@ const names = [
 	'roundErrorText',
 	'extractJsonBlock',
 	'parseBlockOn',
+	'parseTriggerScope',
+	'parseReviewScope',
 	'isCodeFile',
 	'extractPatchPaths',
 	'extractPaths',
@@ -161,6 +163,8 @@ const scope = new Function('basename', `${preludeText}\n${body}\nreturn { ${name
 const {
 	extractJsonBlock,
 	parseBlockOn,
+	parseTriggerScope,
+	parseReviewScope,
 	isCodeFile,
 	extractPatchPaths,
 	roundErrorText,
@@ -526,4 +530,19 @@ test('recheckFindings：长文本截断与全量退化', () => {
 	const slim = recheckFindings(many);
 	assert.equal(slim.length, 120);
 	assert.equal('detail' in slim[0], false);
+});
+
+test('设置项解析：非法值回落到默认值，合法值原样返回', () => {
+	// 这两个函数决定「用户在设置页填了怪值」时闸门按哪种语义跑：
+	// 回落错了就是「只审子 agent」被当成「谁写的都审」，或者「只审代码」变成全审。
+	assert.equal(parseTriggerScope('subagent'), 'subagent');
+	assert.equal(parseTriggerScope('any'), 'any');
+	for (const bogus of ['bogus', '', null, undefined, 42]) {
+		assert.equal(parseTriggerScope(bogus), 'any', `parseTriggerScope(${JSON.stringify(bogus)}) 应该回落到 any`);
+	}
+	assert.equal(parseReviewScope('code'), 'code');
+	assert.equal(parseReviewScope('all'), 'all');
+	for (const bogus of ['bogus', '', null, undefined, 42]) {
+		assert.equal(parseReviewScope(bogus), 'code', `parseReviewScope(${JSON.stringify(bogus)}) 应该回落到 code`);
+	}
 });

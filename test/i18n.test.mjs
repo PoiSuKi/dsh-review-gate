@@ -59,13 +59,38 @@ test('zh / en 词典键集合完全一致', () => {
 	assert.deepEqual(missingInEn, [], `en 缺 ${missingInEn.length} 个键：${missingInEn.join(', ')}`);
 });
 
-test('zh / en 词条都不为空，且中文词条里没有未替换的占位符', () => {
+/** 值等于键时宿主取词包装会当成「缺词条」回退到另一门语言（第 23 轮 P1-1）。 */
+const ALLOWED_PLACEHOLDER_KEYS = new Set(['promptPlaceholders', 'promptContractHint']);
+
+test('zh / en 词条都不为空、值不等于键，中文里没有未替换的占位符', () => {
 	for (const [key, value] of Object.entries(zh)) {
 		assert.equal(typeof value, 'string', `zh.${key} 不是字符串`);
 		assert.ok(value.trim().length > 0, `zh.${key} 是空串`);
+		assert.notEqual(value, key, `zh.${key} 的值不能等于键（取词包装会当成缺词条）`);
+		if (!ALLOWED_PLACEHOLDER_KEYS.has(key)) {
+			assert.ok(!/\{\{[a-zA-Z]+\}\}/u.test(value), `zh.${key} 里有未替换的占位符：${value}`);
+		}
 	}
 	for (const [key, value] of Object.entries(en)) {
-		assert.ok(String(value).trim().length > 0, `en.${key} 是空串`);
+		assert.equal(typeof value, 'string', `en.${key} 不是字符串`);
+		assert.ok(value.trim().length > 0, `en.${key} 是空串`);
+		// 英文词典里 `updated: 'updated'` / `chars: 'chars'` 曾经就是这样：值等于键，
+		// 英文界面直接显示中文（第 23 轮 P1-1）。
+		assert.notEqual(value, key, `en.${key} 的值不能等于键，否则会被当成缺词条回退成中文`);
+	}
+});
+
+test('zh / en 都没有重复键', () => {
+	// `new Function` 求值对象字面量时重复键会被静默合并，只能回源码文本里数。
+	for (const name of ['zh', 'en']) {
+		const text = objectLiteral(SOURCE, name);
+		const counts = new Map();
+		for (const match of text.matchAll(/^\s*'?([A-Za-z0-9_.-]+)'?\s*:/gmu)) {
+			const key = match[1];
+			counts.set(key, (counts.get(key) ?? 0) + 1);
+		}
+		const dup = [...counts].filter(([, count]) => count > 1).map(([key, count]) => `${key}×${count}`);
+		assert.deepEqual(dup, [], `${name} 里有重复键（后者静默覆盖前者）：${dup.join(', ')}`);
 	}
 });
 

@@ -190,7 +190,6 @@ function isWriteTool(name) {
 		if (next === bare) break;
 		bare = next;
 	}
-	if (WRITE_TOOLS.has(name)) return true;
 	return /(?:^|[_-])(?:write|edit|patch)(?:_file)?$/u.test(name);
 }
 
@@ -639,8 +638,11 @@ function extractJsonBlock(text) {
 	for (const key of ['"findings"', '"verdict"']) {
 		for (let at = text.indexOf(key); at >= 0; at = text.indexOf(key, at + 1)) keyHits.push([at, key.length]);
 	}
+	// 按下标排序后可以提前跳出：键名位置是有序数组，窗口一过就不用再看后面的。
+	keyHits.sort((left, right) => left[0] - right[0]);
 	const keyNear = (start) => {
 		for (const [at] of keyHits) {
+			if (at > start + 2000) return false;
 			if (at >= start && at < start + 2000) return true;
 		}
 		return false;
@@ -665,13 +667,10 @@ function extractJsonBlock(text) {
 	// 预筛的窗口不能只看固定 200 字符：审查员不按契约顺序写、把 `summary` 之类
 	// 长字段放在最前面（且没用 json 围栏）时，键名会落在窗口之外，整轮被误判成
 	// 「无法解析」，还把排障方向指向提示词。这里按「起点之后一段范围内有没有键名」判断。
-	const nearKey = (start) => {
-		for (const key of ['"findings"', '"verdict"']) {
-			const at = text.indexOf(key, start);
-			if (at >= 0 && at < start + 2000) return true;
-		}
-		return false;
-	};
+	// 这里必须用 `keyHits`（一次性扫全篇得到的键名位置表），不能再用 `text.indexOf(key, start)`：
+	// 报告根本没给结论 JSON 时（正是解析失败最常见的样本），每个起点都要从自己一直扫到文末，
+	// 3000 个起点 × 2 个键 ≈ 1.7 亿次字符比较，和上一版被修掉的 O(n²) 同一量级（第 23 轮 P2-1）。
+	const lastHit = keyHits.length > 0 ? keyHits[keyHits.length - 1] : -1;
 	let tried = 0;
 	// 顶层起点只豁免最近 24 个：报告里的代码片段在纯文本层面也是「深度 0 的花括号」，
 	// 全部豁免等于把预筛作废（几千个起点又回到 O(n²)）。而真正的结论对象总在文末。
@@ -679,7 +678,8 @@ function extractJsonBlock(text) {
 	for (const start of ordered) {
 		if (tried >= 400) break;
 		// 顶层起点必须试：它们只可能有三五个，窗口是给「几千个嵌套花括号」省时间用的。
-		if (!exempt.has(start) && !nearKey(start)) continue;
+		// 最后一个键名之后的起点（结论对象自己的开头）直接放行，别再查窗口。
+		if (!exempt.has(start) && start <= lastHit && !keyNear(start)) continue;
 		tried += 1;
 		const parsed = tryStart(start);
 		if (parsed) return parsed;
@@ -1045,25 +1045,27 @@ function renderPrompt({ template, reviewId, round, previousFindings, cwd, files,
 	// 落盘那边早就用 `slimFinding` 截到 300，这里对齐同一口径。
 	const recheck = Array.isArray(previousFindings) && previousFindings.length > 0
 		? RECHECK_BLOCK
-			.replaceAll('{{prevRound}}', String(Math.max(1, round - 1)))
-			.replaceAll('{{previousFindings}}', JSON.stringify(recheckFindings(previousFindings), null, 2))
+			.replaceAll('{{prevRound}}', () => String(Math.max(1, round - 1)))
+			.replaceAll('{{previousFindings}}', () => JSON.stringify(recheckFindings(previousFindings), null, 2))
 		: '';
 	const mode = recheck.length > 0 ? '复审' : '首轮全量审查';
 	const modeLine = recheck.length > 0
 		? '上一轮报告已经由主 agent 修改过，你要确认修复是否真的落地，并重新全量过一遍，别只看旧问题。'
 		: '主 agent 刚派子 agent 写完代码，你要在交付前把问题挑出来。';
+	// 替换值一律走函数形式：`replaceAll(占位符, 字符串)` 会把值里的 `$$` / `$&` / `` $` `` / `$'`
+	// 当成替换模式，文件名或审查意见里出现这些序列时提示词会被静默改写（第 23 轮 P2-3）。
 	return template
-		.replaceAll('{{reviewId}}', reviewId)
-		.replaceAll('{{round}}', String(round))
-		.replaceAll('{{mode}}', mode)
-		.replaceAll('{{modeLine}}', modeLine)
-		.replaceAll('{{cwd}}', cwd ?? '(未知，按工作区根目录)')
-		.replaceAll('{{fileCount}}', String(files.length))
-		.replaceAll('{{files}}', fileList)
-		.replaceAll('{{scopeHint}}', scopeHint)
-		.replaceAll('{{dimensionFocus}}', focus ?? '')
-		.replaceAll('{{recheckBlock}}', recheck)
-		.replaceAll('{{reportContract}}', REPORT_CONTRACT.replaceAll('{{reviewId}}', reviewId).replaceAll('{{round}}', String(round)));
+		.replaceAll('{{reviewId}}', () => reviewId)
+		.replaceAll('{{round}}', () => String(round))
+		.replaceAll('{{mode}}', () => mode)
+		.replaceAll('{{modeLine}}', () => modeLine)
+		.replaceAll('{{cwd}}', () => cwd ?? '(未知，按工作区根目录)')
+		.replaceAll('{{fileCount}}', () => String(files.length))
+		.replaceAll('{{files}}', () => fileList)
+		.replaceAll('{{scopeHint}}', () => scopeHint)
+		.replaceAll('{{dimensionFocus}}', () => focus ?? '')
+		.replaceAll('{{recheckBlock}}', () => recheck)
+		.replaceAll('{{reportContract}}', () => REPORT_CONTRACT.replaceAll('{{reviewId}}', () => reviewId).replaceAll('{{round}}', () => String(round)));
 }
 
 /** 团队协作时三名审查员的维度侧重。 */
@@ -1289,6 +1291,9 @@ function createEngine(ctx) {
 		title: item?.title,
 		detail:
 			typeof item?.detail === 'string' && item.detail.length > 300 ? `${item.detail.slice(0, 300)}…` : item?.detail,
+		// 修复建议是用户最想看的一行（第 23 轮 P2-3）：落盘时一并留下，预算与 detail 相同。
+		suggestion:
+			typeof item?.suggestion === 'string' && item.suggestion.length > 300 ? `${item.suggestion.slice(0, 300)}…` : item?.suggestion,
 	});
 
 	const serializeGate = (gate) => ({
@@ -2170,7 +2175,10 @@ function createEngine(ctx) {
 			// 只对补丁类工具做这个启发式：`edit` 的 old_string 不匹配、`write` 被沙箱拒绝
 			// 都是一个字节没落地的原子失败，硬去 stat 只会把「刚才恰好改过同一文件」
 			// 误记成本轮改动。判据是参数里出现了补丁文本键。
-			const patchLike = PATCH_TEXT_KEYS.some((key) => typeof info.input?.[key] === 'string');
+			// `extractPaths` 同时吃「对象里带补丁文本键」和「参数本身就是补丁字符串」两种形状；
+			// 这里只认对象型，字符串型补丁的多文件部分落地就会被误判成原子失败（第 23 轮 P2-2）。
+			const patchLike = typeof info.input === 'string'
+				|| PATCH_TEXT_KEYS.some((key) => typeof info.input?.[key] === 'string');
 			const failedRoot = rootSessionOf(info.sessionId);
 			const failedGate = patchLike ? gateOf(failedRoot) : undefined;
 			if (failedGate) ensureCwd(failedGate, info.sessionId);
@@ -2231,8 +2239,9 @@ function createEngine(ctx) {
 		// 别的插件派的 agent 都属于这一类。先 `gateOf(root)` 再判的话，每次都会给主会话
 		// 建一张 dirty 为空、phase 停在 idle 的「待命」卡片，攒满 40 张挤掉真正在跑的闸门
 		// （第 22 轮 P2-2）。
+		const root = rootSessionOf(String(info.parentSessionId));
 		if (!childGate || childId === root) return;
-		const gate = gateOf(rootSessionOf(String(info.parentSessionId)));
+		const gate = gateOf(root);
 		for (const file of childGate.dirty) addDirty(gate, file);
 		if (childGate.fromSubagent) gate.fromSubagent = true;
 		if (childGate.dirty.size > 0) gate.dirtyAt = Math.max(gate.dirtyAt, childGate.dirtyAt);
@@ -2414,6 +2423,9 @@ function createEngine(ctx) {
 					line: item.line,
 					title: item.title,
 					detail: typeof item.detail === 'string' ? item.detail.slice(0, 600) : undefined,
+					// 与 detail 同一份截断预算：UI 有「建议」一行，不投影就永远渲染不出来
+					// （第 23 轮 P2-3，审查员 agent-38）。
+					suggestion: typeof item.suggestion === 'string' ? item.suggestion.slice(0, 300) : undefined,
 					previous: item.previous,
 				})),
 				records: gate.records.slice(-MAX_RECORDS_PER_GATE).map((record) => ({
@@ -2444,6 +2456,7 @@ function createEngine(ctx) {
 						title: item.title,
 						// detail 截断保留：用户要能看到「为什么错」，但整段 2000 字符会让轮询载荷失控。
 						detail: typeof item.detail === 'string' ? item.detail.slice(0, 300) : undefined,
+						suggestion: typeof item.suggestion === 'string' ? item.suggestion.slice(0, 300) : undefined,
 					})),
 					// 插件重载后 record.reports 会被清空（serializeGate 只留字符数），
 					// 这时再输出 reportChars 会让 UI 显示「查看原文」却点不出内容。
@@ -2815,6 +2828,17 @@ export function apply(ctx) {
 	);
 
 	ctx.effect(() => ctx.on('subagent/start', (info) => engine.onSubagentStart(info)), 'dsh-review-gate: track subagent parentage');
-	ctx.effect(() => ctx.on('subagent/end', (info) => engine.onSubagentEnd(info)), 'dsh-review-gate: review when a coding subagent ends');
+	// 这个监听器里要搬闸门、要动集合：一旦抛错冒进宿主事件总线，整批改动就悄悄留在
+	// 一个再不会 idle 的子会话上。和 `tools/result` 一样兜住并记流水账（第 23 轮 P0-1）。
+	ctx.effect(
+		() => ctx.on('subagent/end', (info) => {
+			try {
+				engine.onSubagentEnd(info);
+			} catch (error) {
+				journal('subagent-end-error', { message: error?.message ?? String(error) });
+			}
+		}),
+		'dsh-review-gate: review when a coding subagent ends',
+	);
 	ctx.effect(() => ctx.on('agent/status', (payload) => engine.onAgentStatus(payload)), 'dsh-review-gate: recheck when the main agent goes idle');
 }

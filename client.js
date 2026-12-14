@@ -72,6 +72,27 @@ window.__ModuleLoader__.load({
 			return fallback;
 		}
 
+		/**
+		 * 推理等级 / 结论 / 结束原因都是英文枚举值，中文界面得换成能读的字
+		 * （第 23 轮 P2-6：卡片上显示 `· high`、历史轮次显示 `fail · 42s`）。
+		 */
+		function effortLabel(t, id) {
+			const raw = String(id ?? '');
+			if (raw === '') return '';
+			return msg(t, `effort.${raw.toLowerCase()}`, EFFORT_ZH_TEXT[raw.toLowerCase()] ?? raw);
+		}
+
+		function verdictLabel(t, verdict) {
+			const raw = String(verdict ?? '');
+			if (raw === '') return '—';
+			return msg(t, `verdict.${raw}`, raw);
+		}
+
+		function stopLabel(t, stopReason) {
+			const raw = String(stopReason ?? 'error');
+			return msg(t, `stop.${raw}`, raw);
+		}
+
 		const card = {
 			border: '1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,.22))',
 			borderRadius: 10,
@@ -189,6 +210,9 @@ window.__ModuleLoader__.load({
 				// 切回前台立刻补一次，不用等下一个间隔。
 				const onVisible = () => {
 					if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+					// 上一轮请求还没回来时不要另起一条链：那条链的 finally 本来就会重新排程，
+					// 这里再调 loop() 会多出一条并行的轮询链，切几次页签频率就翻几倍（第 23 轮 P2-1）。
+					if (busy.current) return;
 					clearTimeout(timer);
 					loop();
 				};
@@ -271,10 +295,13 @@ window.__ModuleLoader__.load({
 						item.file ? h('span', { style: { opacity: 0.66 } }, ` · ${item.file}${item.line ? `:${item.line}` : ''}`) : null,
 						item.status === 'fixed' ? h('span', { style: { opacity: 0.66 } }, ` · ${msg(t, 'fixedMark', '已修复')}`) : null,
 						// detail 是「为什么会错、什么输入下会错」，比 title 更有用；以前从来没渲染过。
+						// 审查员按分段写「现象与触发路径」，不保留换行会被压成一整段（第 23 轮 P2-7）。
 						item.detail && item.detail !== item.title
-							? h('div', { style: { opacity: 0.78, marginTop: 1 } }, item.detail)
+							? h('div', { style: { opacity: 0.78, marginTop: 1, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, item.detail)
 							: null,
-						item.suggestion ? h('div', { style: { opacity: 0.7 } }, `${msg(t, 'suggestion', '建议')}：${item.suggestion}`) : null,
+						item.suggestion
+							? h('div', { style: { opacity: 0.7, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, `${msg(t, 'suggestion', '建议')}：${item.suggestion}`)
+							: null,
 					),
 				),
 				// 以前超过 60 条就直接截断，而上面的计数徽章仍是全量 —— 用户会以为
@@ -360,18 +387,25 @@ window.__ModuleLoader__.load({
 						'button',
 						{
 							style: buttonStyle,
-							onClick: () => onRun?.(gate?.rootSessionId, true),
+							onClick: () => {
+								// 「重开闸门」会清空当前问题清单，卡片上只有一个词看不出来
+								// （浮层底部一直写着「清空历史问题」，两处文案以前不一致，第 23 轮 P2-9）。
+								const total = ['P0', 'P1', 'P2'].reduce((sum, key) => sum + Number(gate?.counts?.[key] ?? 0), 0);
+								if (total > 0 && typeof window !== 'undefined' && typeof window.confirm === 'function'
+									&& !window.confirm(msg(tx, 'resetConfirm', '重开将清空当前问题清单，历史轮次保留。继续？'))) return;
+								onRun?.(gate?.rootSessionId, true);
+							},
 							disabled: running || Boolean(gate?.inflight),
-							title: gate?.inflight ? tx('inflightHint') : undefined,
+							title: gate?.inflight ? tx('inflightHint') : tx('clearHistory'),
 						},
-						tx('reset'),
+						`${tx('reset')}（${tx('clearHistory')}）`,
 					),
 					gate?.inflight ? h('button', { style: buttonStyle, onClick: () => onAbort?.(gate?.rootSessionId) }, tx('abort')) : null,
 				),
 				h(
 					'div',
 					{ style: muted },
-					`${tx('model')}：${gate?.model ? `${gate.model.provider}/${gate.model.model}${gate.model.reasoningEffort ? ` · ${gate.model.reasoningEffort}` : ''}${gate.model.auto ? `（${tx('autoPrefix')}：${gate.model.source ?? tx('followSession')}）` : ''}` : tx('notDispatched')}`,
+					`${tx('model')}：${gate?.model ? `${gate.model.provider}/${gate.model.model}${gate.model.reasoningEffort ? ` · ${effortLabel(tx, gate.model.reasoningEffort)}` : ''}${gate.model.auto ? `（${tx('autoPrefix')}：${gate.model.source ?? tx('followSession')}）` : ''}` : tx('notDispatched')}`,
 				),
 				gate?.lastError ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `${tx('lastError')}：${gate.lastError}`) : null,
 				gate?.holdUntilManual
@@ -426,7 +460,7 @@ window.__ModuleLoader__.load({
 										h(
 											'span',
 											{ style: { fontSize: 11, opacity: 0.6 } },
-											`${record.error ? `${tx('failedTag')}（${record.stopReason ?? 'error'}）` : record.verdict ?? '—'} · ${Math.round((record.durationMs ?? 0) / 1000)}s`,
+											`${record.error ? `${tx('failedTag')}（${stopLabel(tx, record.stopReason)}）` : verdictLabel(tx, record.verdict)} · ${Math.round((record.durationMs ?? 0) / 1000)}s`,
 										),
 									),
 									record.error ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, record.error) : null,
@@ -440,7 +474,7 @@ window.__ModuleLoader__.load({
 			);
 		}
 
-		function GateModal({ sessionId, data, error, notice, onClose, onRun, onAbort, t }) {
+		function GateModal({ sessionId, data, error, notice, running, onClose, onRun, onAbort, t }) {
 			const tx = t ?? ((key) => key);
 			const gates = Array.isArray(data?.gates) ? data.gates : [];
 			const closeRef = React.useRef(null);
@@ -535,27 +569,30 @@ window.__ModuleLoader__.load({
 						h('span', { style: { ...muted, flex: 1 } }, `${tx('sessionTag')} ${String(sessionId ?? '').slice(0, 12)}…`),
 						h('button', { ref: closeRef, type: 'button', style: buttonStyle, onClick: onClose }, tx('close')),
 					),
+					// 这些提示是异步插入的，读屏用户不会自己发现（第 23 轮 P2-8）。
 					notice
-						? h('div', { style: { fontSize: 12, color: '#c0392b', marginBottom: 8 } }, notice)
+						? h('div', { role: 'alert', 'aria-live': 'polite', style: { fontSize: 12, color: '#c0392b', marginBottom: 8 } }, notice)
 						: null,
-					error && !data ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `${tx('readFailed')}${error}`) : null,
+					error && !data ? h('div', { role: 'alert', style: { fontSize: 12, color: '#c0392b' } }, `${tx('readFailed')}${error}`) : null,
 					// 轮询失败但有旧数据：以前继续当新数据渲染，用户看到的是几分钟前的「进行中」。
 					error && data
-						? h('div', { style: { fontSize: 12, color: '#b9770e', marginBottom: 8 } }, `${msg(tx, 'staleData', '刷新失败，下面是上一次成功读取的结果')}：${error}`)
+						? h('div', { role: 'status', 'aria-live': 'polite', style: { fontSize: 12, color: '#b9770e', marginBottom: 8 } }, `${msg(tx, 'staleData', '刷新失败，下面是上一次成功读取的结果')}：${error}`)
 						: null,
 					// stateFor 只投影最近 20 个闸门，超出的不会出现在这里 —— 不说的话
 					// 用户会以为别的会话没被审（第 22 轮 P2-4）。
 					Number(data?.gateTotal ?? 0) > gates.length
 						? h('div', { style: { ...muted, marginBottom: 8 } }, `${msg(tx, 'gateTotalMore', '还有会话的闸门未显示（只显示最近若干个）')} ${Number(data.gateTotal) - gates.length}/${gates.length}`)
 						: null,
-					gates.length === 0
-						? h('div', { style: muted }, tx('empty'))
-						: gates.map((gate) => h(GateCard, { key: gate.rootSessionId, gate, onRun, onAbort, t: tx })),
+					// 三态分明：还没拿到数据时不要说「没有记录」，出错时也不该再叠一句空态
+					// （第 23 轮 P2-2：错误提示和空态以前并排出现，互相打脸）。
+					!data && !error ? h('div', { style: muted }, msg(tx, 'loading', '加载中…')) : null,
+					data && gates.length === 0 ? h('div', { style: muted }, tx('empty')) : null,
+					gates.map((gate) => h(GateCard, { key: gate.rootSessionId, gate, onRun, onAbort, running, t: tx })),
 					h(
 						'div',
 						{ style: { ...row, marginTop: 8 } },
-						h('button', { type: 'button', style: buttonStyle, onClick: () => onRun?.(sessionId, false) }, tx('run')),
-						h('button', { style: buttonStyle, onClick: () => onRun?.(sessionId, true) }, `${tx('reset')}（${tx('clearHistory')}）`),
+						h('button', { type: 'button', style: buttonStyle, disabled: running, onClick: () => onRun?.(sessionId, false) }, tx('run')),
+						h('button', { type: 'button', style: buttonStyle, disabled: running, onClick: () => onRun?.(sessionId, true) }, `${tx('reset')}（${tx('clearHistory')}）`),
 					),
 				),
 			);
@@ -662,6 +699,7 @@ window.__ModuleLoader__.load({
 						data,
 						error,
 						notice,
+						running: busy,
 						onClose: () => setOpen(false),
 						onRun: (target, reset) => {
 							void run(target, reset);
@@ -1082,7 +1120,7 @@ window.__ModuleLoader__.load({
 					),
 					h('textarea', {
 						value: draft ?? '',
-								'aria-label': tx('promptCard'),
+							'aria-label': tx('promptCard'),
 						spellCheck: false,
 						onChange: (event) => setDraft(event.target.value),
 						style: {
@@ -1114,22 +1152,28 @@ window.__ModuleLoader__.load({
 						h('span', { style: muted }, `${tx('refreshEvery')} · ${fmtTime(progress.data?.serverTime)}`),
 					),
 					progress.error && !progress.data ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `${tx('readFailed')}${progress.error}`) : null,
-					(progress.data?.gates ?? []).length === 0
+					// 与浮层同一套三态：没数据不说「没有记录」，有旧数据要说旧（第 23 轮 P2-2）。
+					!progress.data && !progress.error ? h('div', { style: muted }, msg(tx, 'loading', '加载中…')) : null,
+					progress.error && progress.data
+						? h('div', { role: 'status', 'aria-live': 'polite', style: { fontSize: 12, color: '#b9770e' } }, `${msg(tx, 'staleData', '刷新失败，下面是上一次成功读取的结果')}：${progress.error}`)
+						: null,
+					progress.data && (progress.data.gates ?? []).length === 0
 						? h('div', { style: muted }, tx('emptyGates'))
-						: (progress.data?.gates ?? []).map((gate) =>
-							h(GateCard, {
-								key: gate.rootSessionId,
-								gate,
-								running: busy,
-								t: tx,
-								onRun: (sessionId, reset) => {
-									void runFromSettings(sessionId, reset);
-								},
-								onAbort: (sessionId) => {
-									void abortFromSettings(sessionId);
-								},
-							}),
-						),
+						: [],
+					(progress.data?.gates ?? []).map((gate) =>
+						h(GateCard, {
+							key: gate.rootSessionId,
+							gate,
+							running: busy,
+							t: tx,
+							onRun: (sessionId, reset) => {
+								void runFromSettings(sessionId, reset);
+							},
+							onAbort: (sessionId) => {
+								void abortFromSettings(sessionId);
+							},
+						}),
+					),
 					(progress.data?.log ?? []).length > 0
 						? h(
 							'details',
@@ -1153,6 +1197,7 @@ window.__ModuleLoader__.load({
 			run: '立即审查',
 			reset: '重开闸门',
 			clearHistory: '清空历史问题',
+			resetConfirm: '重开将清空当前问题清单，历史轮次保留。继续？',
 			cardSwitch: '开关',
 			cardTrigger: '触发条件',
 			cardModel: '审查模型',
@@ -1213,6 +1258,25 @@ window.__ModuleLoader__.load({
 			'phase.passed': '已放行',
 			'phase.blocked': '已阻塞',
 			'phase.failed': '失败',
+			// 推理等级 / 结论 / 结束原因都是英文枚举值，中文界面要能读（第 23 轮 P2-6）。
+			'effort.minimal': '极低',
+			'effort.low': '低',
+			'effort.medium': '中',
+			'effort.high': '高',
+			'effort.xhigh': '极高',
+			'effort.max': '最高',
+			'effort.none': '无',
+			'verdict.pass': '通过',
+			'verdict.fail': '不通过',
+			'verdict.unparsed': '报告无法解析',
+			'verdict.unknown': '未知',
+			'verdict.empty': '无结论',
+			'stop.completed': '完成',
+			'stop.aborted': '被中止',
+			'stop.error': '出错',
+			'stop.timeout': '超时',
+			'stop.max-tokens': '输出被截断',
+			'stop.refusal': '拒绝本次审查',
 			intro:
 				'派出子 agent 写完代码后，插件用下面选定的模型另派一个独立会话做代码审查（逻辑/功能/安全/BUG/UI 全量），' +
 				'按 P0/P1/P2 分级回传给当前会话的 agent；主 agent 改完、本轮结束自动复审，直到没有阻断问题或到达轮数上限。' +
@@ -1273,6 +1337,7 @@ window.__ModuleLoader__.load({
 			run: 'Review now',
 			reset: 'Reset gate',
 			clearHistory: 'clear history',
+			resetConfirm: 'Resetting clears the current findings; past rounds stay. Continue?',
 			cardSwitch: 'Enable',
 			cardTrigger: 'Trigger',
 			cardModel: 'Review model',
@@ -1284,7 +1349,9 @@ window.__ModuleLoader__.load({
 			abort: 'Abort',
 			running: '● running',
 			roundOf: 'round',
-			updated: 'updated',
+			// 值不能等于键：取词包装把「值 === 键」当成缺词条回退到中文
+			// （第 23 轮 P1-1，审查员 agent-38）。
+			updated: 'updated at',
 			model: 'Review model',
 			notDispatched: 'not dispatched',
 			lastError: 'Last error',
@@ -1307,7 +1374,7 @@ window.__ModuleLoader__.load({
 			reportEmpty: '(no raw report kept for this round)',
 			reportFailed: 'Could not fetch the raw report',
 			reportPeek: 'View raw report',
-			chars: 'chars',
+			chars: 'characters',
 			loading: 'Loading…',
 			loadingSettings: 'Reading review settings…',
 			saved: 'Saved',
@@ -1360,6 +1427,24 @@ window.__ModuleLoader__.load({
 			'phase.passed': 'Passed',
 			'phase.blocked': 'Blocked',
 			'phase.failed': 'Failed',
+			'effort.minimal': 'Minimal',
+			'effort.low': 'Low',
+			'effort.medium': 'Medium',
+			'effort.high': 'High',
+			'effort.xhigh': 'Extra high',
+			'effort.max': 'Max',
+			'effort.none': 'None',
+			'verdict.pass': 'Pass',
+			'verdict.fail': 'Fail',
+			'verdict.unparsed': 'Unparseable report',
+			'verdict.unknown': 'Unknown',
+			'verdict.empty': 'No conclusion',
+			'stop.completed': 'completed',
+			'stop.aborted': 'aborted',
+			'stop.error': 'error',
+			'stop.timeout': 'timeout',
+			'stop.max-tokens': 'truncated',
+			'stop.refusal': 'refused',
 			intro:
 				'After a subagent writes code, the plugin dispatches a separate review agent on the model selected below ' +
 				'(independent context, not a fork). Findings are graded P0/P1/P2 and delivered back to the session agent, ' +
@@ -1380,7 +1465,6 @@ window.__ModuleLoader__.load({
 			promptChars: 'Currently',
 			promptCharsUnit: 'characters.',
 			'retry': 'Retry',
-			savedReviewScope: 'Review scope saved',
 			staleData: 'Refresh failed — showing the last successful result',
 			moreFindings: 'More findings not shown (counts above cover all)',
 			gateTotalMore: 'More session gates not shown (latest ones only)',
