@@ -713,22 +713,22 @@ window.__ModuleLoader__.load({
 						'label',
 						{ style: { ...row, cursor: 'pointer' } },
 						h('input', { type: 'checkbox', checked: values.enabled !== false, onChange: toggle('enabled'), disabled: busy }),
-						h('span', {}, '启用交付前独立审查'),
-						h('span', { style: muted }, '（主 agent 这一轮结束、且本轮有未审改动时自动开始；谁写的代码都算）'),
+						h('span', {}, msg(tx, 'toggleEnabled', '启用交付前独立审查')),
+						h('span', { style: muted }, msg(tx, 'toggleEnabledHint', '（主 agent 这一轮结束、且本轮有未审改动时自动开始；谁写的代码都算）')),
 					),
 					h(
 						'label',
 						{ style: { ...row, cursor: 'pointer' } },
 						h('input', { type: 'checkbox', checked: values.team === true, onChange: toggle('team'), disabled: busy }),
-						h('span', {}, '智能体团队协作'),
-						h('span', { style: muted }, '（并行派 3 名审查员：逻辑/功能/BUG、安全/性能、UI/可维护性，再由插件合并去重判定）'),
+						h('span', {}, msg(tx, 'toggleTeam', '智能体团队协作')),
+						h('span', { style: muted }, msg(tx, 'toggleTeamHint', '（并行派 3 名审查员：逻辑/功能/BUG、安全/性能、UI/可维护性，再由插件合并去重判定）')),
 					),
 					h(
 						'label',
 						{ style: { ...row, cursor: 'pointer' } },
 						h('input', { type: 'checkbox', checked: values.autoRecheck !== false, onChange: toggle('autoRecheck'), disabled: busy }),
-						h('span', {}, '修改后自动复审'),
-						h('span', { style: muted }, '（主 agent 改完、本轮结束时自动带上一轮问题清单复审；关掉就只能手动点“立即审查”）'),
+						h('span', {}, msg(tx, 'toggleRecheck', '修改后自动复审')),
+						h('span', { style: muted }, msg(tx, 'toggleRecheckHint', '（主 agent 改完、本轮结束时自动带上一轮问题清单复审；关掉就只能手动点“立即审查”）')),
 					),
 				),
 
@@ -747,11 +747,11 @@ window.__ModuleLoader__.load({
 								value: values.triggerScope ?? 'any',
 								disabled: busy,
 								onChange: (event) => {
-									void save({ triggerScope: event.target.value }, '触发范围已保存');
+									void save({ triggerScope: event.target.value }, msg(tx, 'savedTrigger', '触发范围已保存'));
 								},
 							},
-							h('option', { key: 'any', value: 'any' }, '本轮结束有未审改动就审（谁写的都审）'),
-							h('option', { key: 'subagent', value: 'subagent' }, '只审子 agent 写的代码'),
+							h('option', { key: 'any', value: 'any' }, msg(tx, 'scopeAny', '本轮结束有未审改动就审（谁写的都审）')),
+							h('option', { key: 'subagent', value: 'subagent' }, msg(tx, 'scopeSubagent', '只审子 agent 写的代码')),
 						),
 					),
 					h(
@@ -768,8 +768,8 @@ window.__ModuleLoader__.load({
 									void save({ reviewScope: event.target.value }, '审查范围已保存');
 								},
 							},
-							h('option', { key: 'code', value: 'code' }, '只审代码（推荐，默认）'),
-							h('option', { key: 'all', value: 'all' }, '本轮所有写文件都审'),
+							h('option', { key: 'code', value: 'code' }, msg(tx, 'reviewCode', '只审代码（推荐，默认）')),
+							h('option', { key: 'all', value: 'all' }, msg(tx, 'reviewAll', '本轮所有写文件都审')),
 						),
 					),
 					h(
@@ -792,7 +792,7 @@ window.__ModuleLoader__.load({
 					h(
 						'div',
 						{ style: row },
-						h('span', { style: labelStyle }, '供应商'),
+						h('span', { style: labelStyle }, msg(tx, 'provider', '供应商')),
 						h(
 							'select',
 							{
@@ -802,14 +802,14 @@ window.__ModuleLoader__.load({
 								onChange: (event) => {
 									const provider = event.target.value;
 									const first = catalog.find((item) => item.id === provider)?.models?.[0]?.id ?? '';
-									void save({ provider, model: first, reasoningEffort: '' }, '模型已保存');
+									void save({ provider, model: first, reasoningEffort: '' }, msg(tx, 'savedModel', '模型已保存'));
 								},
 							},
-							[h('option', { key: '', value: '' }, '（自动：跟随本会话模型）')].concat(
+							[h('option', { key: '', value: '' }, msg(tx, 'autoFollow', '（自动：跟随本会话模型）'))].concat(
 								catalog.map((item) => h('option', { key: item.id, value: item.id }, item.name ?? item.id)),
 							),
 						),
-						h('span', { style: labelStyle }, '模型'),
+						h('span', { style: labelStyle }, msg(tx, 'modelId', '模型')),
 						h(
 							'select',
 							{
@@ -820,7 +820,7 @@ window.__ModuleLoader__.load({
 									void save({ provider: values.provider ?? '', model: event.target.value, reasoningEffort: '' }, '模型已保存');
 								},
 							},
-							[h('option', { key: '', value: '' }, providerRow ? '（跟随本会话模型）' : '（先选供应商）')].concat(
+							[h('option', { key: '', value: '' }, providerRow ? msg(tx, 'followSessionOpt', '（跟随本会话模型）') : msg(tx, 'pickProviderFirst', '（先选供应商）'))].concat(
 								(providerRow?.models ?? []).map((item) => h('option', { key: item.id, value: item.id }, item.name ?? item.id)),
 							),
 						),
@@ -828,7 +828,7 @@ window.__ModuleLoader__.load({
 					h(
 						'div',
 						{ style: row },
-						h('span', { style: labelStyle }, '推理等级'),
+						h('span', { style: labelStyle }, msg(tx, 'effort', '推理等级')),
 						h(
 							'select',
 							{
@@ -839,7 +839,7 @@ window.__ModuleLoader__.load({
 									void save({ reasoningEffort: event.target.value }, '推理等级已保存');
 								},
 							},
-							[h('option', { key: '', value: '' }, efforts.length > 0 ? `模型默认${effortNote ? `（${effortNote}）` : ''}` : '该模型没有可调等级')].concat(
+							[h('option', { key: '', value: '' }, efforts.length > 0 ? `模型默认${effortNote ? `（${effortNote}）` : ''}` : msg(tx, 'noEffort', '该模型没有可调等级'))].concat(
 								efforts.map((item) => h('option', { key: item.id, value: item.id }, item.name ?? item.id)),
 							),
 						),
@@ -848,7 +848,7 @@ window.__ModuleLoader__.load({
 					h(
 						'div',
 						{ style: muted },
-						'审查由插件用这里选定的模型**另派一个独立会话**（`provider: spawn`，不复用主会话上下文，也不是 fork）。',
+						'审查由插件用这里选定的模型另派一个独立会话（provider: spawn，不复用主会话上下文，也不是 fork）。',
 					),
 				),
 
@@ -859,7 +859,7 @@ window.__ModuleLoader__.load({
 					h(
 						'div',
 						{ style: row },
-						h('span', { style: labelStyle }, '阻断等级'),
+						h('span', { style: labelStyle }, msg(tx, 'blockOn', '阻断等级')),
 						...['P0', 'P1', 'P2'].map((severity) =>
 							h(
 								'label',
@@ -909,22 +909,22 @@ window.__ModuleLoader__.load({
 					h(
 						'div',
 						{ style: row },
-						h('span', { style: { fontWeight: 600, flex: 1 } }, '审查提示词'),
-						h('button', { style: buttonStyle, disabled: busy, onClick: () => setDraft(settings?.defaults?.prompt ?? '') }, '填入默认提示词'),
+						h('span', { style: { fontWeight: 600, flex: 1 } }, msg(tx, 'promptCard', '审查提示词')),
+						h('button', { style: buttonStyle, disabled: busy, onClick: () => setDraft(settings?.defaults?.prompt ?? '') }, msg(tx, 'fillDefault', '填入默认提示词')),
 						h('button', {
 							style: buttonStyle,
 							disabled: busy,
 							onClick: () => {
-								void save({ prompt: settings?.defaults?.prompt ?? '' }, '已恢复默认提示词');
+								void save({ prompt: settings?.defaults?.prompt ?? '' }, msg(tx, 'restoredDefault', '已恢复默认提示词'));
 							},
-						}, '恢复默认并保存'),
+						}, msg(tx, 'restoreDefault', '恢复默认并保存')),
 						h('button', {
 							style: buttonStyle,
 							disabled: busy,
 							onClick: () => {
-								void save({ prompt: draft ?? '' }, '提示词已保存');
+								void save({ prompt: draft ?? '' }, msg(tx, 'savedPrompt', '提示词已保存'));
 							},
-						}, '保存提示词'),
+						}, msg(tx, 'savePrompt', '保存提示词')),
 					),
 					h('textarea', {
 						value: draft ?? '',
@@ -1052,7 +1052,7 @@ window.__ModuleLoader__.load({
 			'phase.blocked': '已阻塞',
 			'phase.failed': '失败',
 			intro:
-				'派出子 agent 写完代码后，插件用下面选定的模型**另派一个独立会话**做代码审查（逻辑/功能/安全/BUG/UI 全量），' +
+				'派出子 agent 写完代码后，插件用下面选定的模型另派一个独立会话做代码审查（逻辑/功能/安全/BUG/UI 全量），' +
 				'按 P0/P1/P2 分级回传给当前会话的 agent；主 agent 改完、本轮结束自动复审，直到没有阻断问题或到达轮数上限。' +
 				'审查是只读的，不会与主 agent 自己的审查抢资源或覆盖结论。',
 		};
@@ -1112,6 +1112,32 @@ window.__ModuleLoader__.load({
 			sessionTag: 'Session',
 			runFailed: 'Could not start the review',
 			abortFailed: 'Could not abort',
+			toggleEnabled: 'Enable pre-delivery review',
+			toggleEnabledHint: '(starts when this turn ends with unreviewed changes — whoever wrote them)',
+			toggleTeam: 'Agent team collaboration',
+			toggleTeamHint: '(three reviewers in parallel: logic/features/bugs, security/performance, UI/maintainability; merged and de-duplicated)',
+			toggleRecheck: 'Re-review after fixes',
+			toggleRecheckHint: '(re-reviews with the previous findings once a fixing turn ends; off = manual only)',
+			savedTrigger: 'Trigger scope saved',
+			scopeAny: 'Any unreviewed change at turn end (whoever wrote it)',
+			scopeSubagent: 'Only code written by subagents',
+			reviewCode: 'Code only (recommended, default)',
+			reviewAll: 'Every file written this turn',
+			provider: 'Provider',
+			modelId: 'Model',
+			effort: 'Reasoning effort',
+			blockOn: 'Blocking severities',
+			autoFollow: '(auto: follow this session model)',
+			followSessionOpt: '(follow this session model)',
+			pickProviderFirst: '(pick a provider first)',
+			noEffort: 'no adjustable effort for this model',
+			savedModel: 'Model saved',
+			promptCard: 'Review prompt',
+			fillDefault: 'Fill in the default prompt',
+			restoreDefault: 'Restore default and save',
+			savePrompt: 'Save prompt',
+			restoredDefault: 'Default prompt restored',
+			savedPrompt: 'Prompt saved',
 			'phase.idle': 'Idle',
 			'phase.reviewing': 'Reviewing',
 			'phase.awaiting-fix': 'Awaiting fixes',

@@ -212,7 +212,15 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.15（当前交付版）
+### 0.1.16（当前交付版）
+
+- **P2：派遣中途失败时不再留悬空 Promise**：0.1.15 加的 `controller.abort(error)` 让「已派出但没走到 `Promise.all`」的 `activation.result` 变成无人接手——一旦它以中止错误 reject，就是进程级 `unhandledRejection`。补一行 `void Promise.allSettled(activations.map((a) => Promise.resolve(a.result)))` 接手。
+- **P2：只送审前 40 个时不清 `fromSubagent`**：一次写了 45 个文件时本轮只送 40 个，剩下 10 个还挂在 `dirty` 里；旧代码无条件清标记，于是 `triggerScope=subagent` 下这 10 个要等下一次子 agent 写文件才会被审。改成 `gate.fromSubagent = gate.dirty.size === 0 ? false : gate.fromSubagent`——**标记只在待审清单真的清空时清**。
+- **P2：用户点「中止」后文案不再骗人**：`roundErrorText()` 增加 `held` 入参，`aborted` 分两种说法——用户中止说「点「立即审查」才会继续」，超时说「下次空闲自动重试」，调用处传 `held: gate.holdUntilManual === true`。
+- **P2：说明文字里的 Markdown 标记去掉**：`**另派一个独立会话**`、`` `provider: spawn` `` 这类字符串是直接当文本节点渲染的，页面上看到的是字面星号与反引号。改成纯文本。
+- **P2：设置页的标签、选项、保存提示接入 i18n**：26 处（三个开关及说明、触发范围与审查范围的下拉选项、供应商/模型/推理等级/阻断等级四个字段名、自动与跟随会话的选项文案、提示词卡的四个按钮与三处保存提示）改成 `msg(tx, key, '中文兜底')`，英文词典补齐对应条目。**长段说明文字仍是中文**——那部分是内容，不是控件标签，见已知边界。
+
+### 0.1.15
 
 - **P1：`triggerScope=subagent` 下失败不再「假装会重试」**。`gate.fromSubagent = false` 原本写在「三个审查员都派出去之后」，于是失败轮（不可解析 / 超时）保留着 `dirty`，下次空闲却因为「没有子 agent 写入」被 `index.js` 的触发条件直接 `return` —— 错误文案承诺的「下次空闲自动重试」永远不会发生，`failStreak` 也停在 1，连「连续失败暂停」都触发不了。现在这行移到 `finalizeRound` 成功消费 `dirty` 之后：标记只在改动真被审过才清。
 - **派遣中途抛错要收掉已派出的审查员**：团队模式下逐个 `startActivation`，第 2/3 个失败（并发被拒 / provider 起不来）时 `controller` 从没 `abort`，已启动的 1–2 名会跑到自然结束，还以 `delivery:'parent'` 把报告投给主 agent；此时 `inflight` 已清空，下一次空闲还能再派 3 名，并发被白烧一倍。现在 `catch` 开头统一 `controller.abort(error)`。

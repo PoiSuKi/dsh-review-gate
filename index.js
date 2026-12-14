@@ -366,10 +366,16 @@ function looksLikeReport(parsed) {
  * 「审查员拒答」全被指向提示词，排障方向是错的。这里按 stopReason 分支，
  * 只有真的正常结束却没吐 JSON 时才提 {{reportContract}}。
  */
-function roundErrorText({ verdict, stopReason, reportChars, reportFile }) {
+function roundErrorText({ verdict, stopReason, reportChars, reportFile, held }) {
 	const chars = Array.isArray(reportChars) ? reportChars.join('/') : String(reportChars ?? 0);
 	const saved = reportFile ? `；原文已存到 ${reportFile}` : '';
-	if (stopReason === 'aborted') return `审查员在给出结论前被结束（aborted），本轮报告不完整${saved}。这批改动保留，下次空闲自动重试。`;
+	// 中止有两种：用户点了「中止」（之后不再自动派），或超时。两者「接下来会怎样」不同，
+	// 文案必须分开，否则界面说的和闸门做的相反。
+	if (stopReason === 'aborted') {
+		return held
+			? `审查员被用户中止（aborted），本轮报告不完整${saved}。这批改动保留，点「立即审查」才会继续。`
+			: `审查员在给出结论前被结束（aborted），本轮报告不完整${saved}。这批改动保留，下次空闲自动重试。`;
+	}
 	if (stopReason === 'max-tokens') return `审查员输出被截断（max-tokens），没拿到完整结论${saved}。可以在设置里调大单轮输出上限，或换上下文更大的模型。`;
 	if (stopReason === 'refusal') return `审查员拒绝了本次审查（refusal）${saved}。请检查提示词是否被模型判成了不当请求。`;
 	if (verdict === 'unparsed') return `审查报告已返回（${chars} 字符），但没解析出结论 JSON${saved}。请查看原文，并确认提示词包含 {{reportContract}}。`;
@@ -1174,7 +1180,8 @@ function createEngine(ctx) {
 		// 子 agent 写入标记跟着「这批改动被消费掉」一起清，而不是一派出就清：
 		// 失败轮会保留 dirty，若此时标记已清，triggerScope='subagent' 的闸门在下次空闲
 		// 会因为「没有子 agent 写入」直接 return —— 错误文案承诺的重试永远不会发生。
-		gate.fromSubagent = false;
+		// 另外「只送审前 40 个」时也有剩余文件，它们同样还没被审过，标记得留着。
+		gate.fromSubagent = gate.dirty.size === 0 ? false : gate.fromSubagent;
 		touch(gate);
 		pushLog(`第 ${record.round} 轮完成：${gate.phase}（P0=${record.counts.P0} P1=${record.counts.P1} P2=${record.counts.P2}）`);
 	};
@@ -1394,6 +1401,7 @@ function createEngine(ctx) {
 					stopReason: verdict === 'unparsed' && stopReason === 'completed' ? 'error' : stopReason,
 					reportChars: reports.map((report) => report.length),
 					reportFile,
+					held: gate.holdUntilManual === true,
 				}),
 				durationMs: now() - startedAt,
 				reports,
@@ -1405,6 +1413,9 @@ function createEngine(ctx) {
 			// 否则它们会跑到自然结束，还以 delivery:'parent' 把报告投给主 agent，
 			// 而 inflight 已经清空，下一次空闲还能再派一批 —— 并发被白烧一倍。
 			if (!controller.signal.aborted) controller.abort(error);
+			// 这条路径再也不会 await 它们的 result 了：接一手，避免中止让 result reject 时
+			// 冒成进程级 unhandledRejection。
+			void Promise.allSettled(activations.map((activation) => Promise.resolve(activation.result)));
 			// 「宿主并发已满」是环境限制（别的 agent 正占着并发），不是模型不吐结论：
 			// 计进 failStreak 会在连续 3 次后提示「请换模型」，把人带向完全错误的排障方向。
 			// 这里只记录状态，等主 agent 下次空闲再试，计数留给真正的模型失败。
