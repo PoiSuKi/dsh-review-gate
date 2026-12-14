@@ -212,7 +212,22 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.28（当前交付版）
+### 0.1.29（当前交付版）
+
+新一轮复审（P0 0 / P1 0 / P2 8，通过）逐条修复。
+
+- **P2-1 带前缀的写文件工具不再漏判**：`isWriteTool()` 只拿原始工具名比白名单，剥前缀后的 `bare` 只参与了排除名单。`create_file` / `createfile` 又不满足 `_write$` 后缀正则 —— 宿主把工具注册成 `dsh_create_file` 时，一次纯新建文件的改动既不进 `gate.dirty`、也不进提示词清单，自动审查根本不触发。现在 `WRITE_TOOLS.has(name) || WRITE_TOOLS.has(bare)`。
+- **P2-2 修补裸值时不再改坏合法值**：合法性判定只看冒号后第一个字符，`"title": "合法标题"` 这种带空格的写法会被当成裸值，修成 `"title":"\"合法标题\""`，而且 `JSON.parse` 仍然成功 —— 错误值静默进报告，比直接报错更难发现。现在先跳过空白再判定。
+- **P2-3 裸值里的成对花括号不再截断**：遇到第一个 `}` 就收尾的话，`"detail":用 {a} 包起来` 会被修成 `"用 {a"`，剩下的 `} 包起来` 留在对象里，整份 JSON 仍然解析失败。现在只有「`}` 后面紧跟 `,` / `}` / 结尾」才算值结束。另外**没有围栏的裸 JSON 报告**以前完全不走修补路径，现在补了一轮有上限（40 个候选、必须含 `"findings"`）的修补尝试，避免把刚压掉的 O(n²) 请回来。
+- **P2-4 发布脚本不再把旧 commit 带进新版本行**：`_probe/bump.cjs` 就地改上一版那一行，`source.commit` 原样留着，按 commit 拉代码的用户会拿到上一版；循环还遍历 `index.plugins` 下所有插件，多插件时会一起被改成同一版本号。现在只处理 `dsh-review-gate`，并支持第三个参数 `commit`（不传就明确提示「推代码后记得回填」）。
+- **P2-5 发布脚本先校验、再原子写**：删掉「降级之后又去匹配『当前交付版』」那段永不命中的死分支；新增 semver 逐段比较，传错版本号（或重复跑同一版）直接退出；三个文件都改成先写 `<path>.tmp` 再 `renameSync`，中途失败不会留下改了一半的发布状态。
+- **P2-6 删掉一个永不为真的分支**：`carriedBlocking && verdict === 'pass'` —— 补录的 `unverified` 条目已经算进 `counts`，`mergeVerdict()` 在有阻断条目时必然返回 `fail`，这行永远命中不了，只会让人以为还有第二条兜底路径。
+- **P2-7 只填模型名时按目录反查供应商**：供应商是从本会话借来的，会话跑在另一家 provider 上（会话用 ollama、设置的模型属于 openai）就会拼出不存在的路由，`resolveModelInfo` 失败 → `failStreak` 累到 3 → 闸门 `blocked`，而界面只说「请换模型」。现在按裸模型名在模型目录里反查真正的供应商并改写路由，查不到就写日志说明「沿用 X/Y」，不再让用户猜。
+- **P2-8 测试补两组回归**：`isWriteTool('dsh_create_file')` / `mcp__fs__create_file` 必须为真（P2-1 的回归），以及 P2-2 / P2-3 的两个修补用例（带空格的合法值不被改坏、裸值里成对花括号不被截断）。`finalizeRound` / `hydrateState` 在 `createEngine` 闭包里，切片单测拿不到，这块仍缺覆盖 —— 记为已知缺口。
+
+测试：`node --test` **18 项全过**；`node --check index.js` 通过；发布脚本对「降级到 0.1.27」实测拒绝退出。
+
+### 0.1.28
 
 修掉用户复现出来的「报告已返回，但没解析出结论 JSON」（原文 14038 字符，`reports/rg-1-ghtje.txt`）。
 

@@ -185,6 +185,10 @@ function isWriteTool(name) {
 	let bare = String(name ?? '');
 	for (;;) {
 		if (NOT_FILE_TOOLS.has(bare)) return false;
+		// 白名单也要**逐级**比：`dsh_create_file` 剥一次是 `create_file`、再剥一次就成 `file`
+		// 了 —— 只在剥完之后比一次，等于永远比的是最后一段。`create_file` / `createfile`
+		// 又不满足下面的 `_write$` 后缀正则，于是纯新建文件的改动整轮都不进闸门。
+		if (WRITE_TOOLS.has(bare)) return true;
 		const next = bare.replace(/^[a-z0-9]+(?:__|_)/u, '');
 		if (next === bare) break;
 		bare = next;
@@ -489,23 +493,37 @@ function repairBareValues(text) {
 		}
 		const valueAt = best.at + best.key.length;
 		out += text.slice(cursor, valueAt);
-		const head = text[valueAt] ?? '';
+		// 冒号后面常常有空格（`"title": "…"`）。不跳过空白就只看首字符的话，`"` 被当成
+		// 「值以空白开头」，合法字符串被整段当成裸值重新加引号 —— 实测会把
+		// `"title": "合法标题"` 修成 `"title":"\"合法标题\""`，而且 JSON.parse 仍然成功，
+		// 错误值静默进报告，比报错更难发现。
+		let valueFrom = valueAt;
+		while (valueFrom < text.length && /\s/u.test(text[valueFrom])) valueFrom += 1;
+		out += text.slice(valueAt, valueFrom);
+		const head = text[valueFrom] ?? '';
 		// `t` / `f` / `n` 必须整词比对：真机样本里裸值就是 `for (const row of …` 开头的，
 		// 只比首字母会把它当成 `false` 放过去，修补等于没做。
-		const literal = text.startsWith('true', valueAt) || text.startsWith('false', valueAt) || text.startsWith('null', valueAt);
+		const literal = text.startsWith('true', valueFrom) || text.startsWith('false', valueFrom) || text.startsWith('null', valueFrom);
 		const legal = head === '"' || head === '{' || head === '[' || head === '-' || (head >= '0' && head <= '9') || literal;
 		if (legal) {
 			out += head;
-			cursor = valueAt + 1;
+			cursor = valueFrom + 1;
 			continue;
 		}
-		let end = valueAt;
+		// 裸值里可能出现成对的花括号（`用 {a} 包起来`）。遇到 `}` 就收尾的话，会把值截成
+		// `"用 {a"`，剩下的 `} 包起来` 留在对象里，整份 JSON 仍然解析失败。
+		// 只有「`}` 后面紧跟 `,` / `}` / 结尾」才算值的结束。
+		let end = valueFrom;
 		while (end < text.length) {
-			if (text[end] === '}') break;
 			if (text[end] === ',' && text[end + 1] === '"') break;
+			if (text[end] === '}') {
+				let look = end + 1;
+				while (look < text.length && /\s/u.test(text[look])) look += 1;
+				if (look >= text.length || text[look] === ',' || text[look] === '}') break;
+			}
 			end += 1;
 		}
-		const raw = text.slice(valueAt, end).trim();
+		const raw = text.slice(valueFrom, end).trim();
 		out += `"${raw.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('\n', '\\n').replaceAll('\r', '')}"`;
 		cursor = end;
 	}
@@ -578,6 +596,22 @@ function extractJsonBlock(text) {
 		}
 	}
 	const ordered = [...starts].sort((a, b) => b - a);
+	// 没有围栏的裸 JSON 报告走不到上面的围栏分支，值没加引号时同样要能救回来。
+	// 这里补一轮有上限（40 个候选）的修补尝试：每个候选都要做一次全文切片 + 改写，
+	// 不设上限就等于把刚压掉的 O(n²) 请回来。只有含 `"findings"` 的候选才值得试。
+	let repairedTries = 0;
+	for (const start of ordered) {
+		if (repairedTries >= 40) break;
+		const candidate = sliceBalancedObject(text, start);
+		if (!candidate || candidate.length < 40 || !candidate.includes('"findings"')) continue;
+		repairedTries += 1;
+		try {
+			const parsed = JSON.parse(repairBareValues(candidate));
+			if (looksLikeReport(parsed)) return parsed;
+		} catch {
+			// 修补后仍非法：继续往前找。
+		}
+	}
 	// 预筛：一份 28k 字符、满是代码片段却没给结论的报告有几千个左花括号，每个都从该点
 	// 扫到文末是 O(n²)（≈1.4 亿次字符比较），而且同步跑在宿主主线程上 —— 那段时间
 	// 所有工具调用和 UI 轮询都被卡住。结论对象的键一定出现在对象开头，扫不到的直接跳过。
@@ -1405,6 +1439,20 @@ function createEngine(ctx) {
 				if (!sessionRoute) pushLog('读不到本会话当前模型（agent.model.current() 不可用），本次退回模型目录首项');
 			}
 		}
+		// 设置里只填模型名、没填供应商时，供应商是从本会话借来的。会话跑在另一家 provider 上
+		// （比如会话用 ollama，设置的模型属于 openai）就会拼出一个不存在的路由：
+		// resolveModelInfo 失败 → failStreak 累到 3 → 闸门 blocked，UI 上只说「请换模型」。
+		// 这里按裸模型名在目录里反查真正的供应商，找不到就写清楚，别让用户猜。
+		if (prefs.model && !prefs.provider && provider) {
+			const catalog = await loadCatalog();
+			const owner = catalog.find((row) => (row.models ?? []).some((item) => item.id === model));
+			if (owner && owner.id !== provider) {
+				pushLog(`模型 ${model} 不在 ${provider} 上，按模型目录改用 ${owner.id}`);
+				provider = owner.id;
+			} else if (!owner) {
+				pushLog(`模型目录里没有 ${model}，沿用 ${provider}/${model}`);
+			}
+		}
 		if (!provider || !model) return undefined;
 		let efforts = [];
 		try {
@@ -1762,7 +1810,9 @@ function createEngine(ctx) {
 				&& String(item.detail ?? '').startsWith(UNVERIFIED_PREFIX)
 				&& (gate.blockOn ?? ['P0', 'P1']).includes(item.severity));
 			if (carried > 0 && verdict !== 'unparsed') {
-				if (carriedBlocking && verdict === 'pass') verdict = 'fail';
+				// 不用再补一句 `if (carriedBlocking && verdict === 'pass') verdict = 'fail'`：
+				// 补录的 unverified 条目已经算进 counts，`mergeVerdict` 在有阻断条目时
+				// 必然返回 fail。以前那行永远不会命中，读起来却像是另一条兜底路径。
 				pushLog(
 					`复审报告里有 ${carried} 条上一轮问题没被点名，按未修处理`
 						+ (carriedBlocking ? '（已计入阻断判定）' : '（均属不阻断等级）'),

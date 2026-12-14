@@ -1,4 +1,4 @@
-# 安装教程 · dsh-review-gate 0.1.28（在另一台 DSH 上部署）
+# 安装教程 · dsh-review-gate 0.1.29（在另一台 DSH 上部署）
 
 本文只讲"怎么在另一台机器上装好并验证"。设计、消息格式、验收对照见 `README.md`、`docs/MESSAGE-FORMAT.md`、`docs/ACCEPTANCE.md`。
 
@@ -22,10 +22,10 @@ profile 路径（下文用 `<PROFILE>` 代指）：
 
 ## 1. 拿到安装包
 
-`dsh-review-gate-0.1.28.zip` 里有：
+`dsh-review-gate-0.1.29.zip` 里有：
 
 ```
-dsh-review-gate-0.1.28.tgz     ← 真正的安装包（npm pack 产物，13 个文件：含 test/）
+dsh-review-gate-0.1.29.tgz     ← 真正的安装包（npm pack 产物，13 个文件：含 test/）
 README.md                     ← 功能、设计、设置项、触发条件、更新日志、验收对照
 INSTALL.md                    ← 本文
 LICENSE                       ← MIT
@@ -45,7 +45,7 @@ DSH 自带 `plugin_manager`（GUI「插件」页用的是同一条通道），�
 **A-1 在 DSH 会话里让 agent 执行一条工具调用：**
 
 ```
-plugin_manager install_bundle  target="D:\plugins\dsh-review-gate-0.1.28.tgz"
+plugin_manager install_bundle  target="D:\plugins\dsh-review-gate-0.1.29.tgz"
 ```
 
 把 target 换成你解压后的实际路径（macOS/Linux 用 `/Users/you/plugins/...`）。
@@ -54,7 +54,7 @@ plugin_manager install_bundle  target="D:\plugins\dsh-review-gate-0.1.28.tgz"
 
 ```json
 {"stage":"enable","enabled":true,"changed":true,"application":"applied",
- "bundle":"dsh-review-gate","version":"0.1.28","warnings":[]}
+ "bundle":"dsh-review-gate","version":"0.1.29","warnings":[]}
 ```
 
 `application: "applied"` 表示**不需要重启**，热生效。
@@ -63,13 +63,13 @@ plugin_manager install_bundle  target="D:\plugins\dsh-review-gate-0.1.28.tgz"
 
 **A-3 刷新浏览器页面**（F5），然后在设置侧栏找到「交付前审查」。
 
-**A-4 如果你更想点界面：** GUI → 插件（Plugins）→ 安装/从文件安装 → 选 `dsh-review-gate-0.1.28.tgz`。不同版本这页的文案略有差别，效果与 A-1 等价。
+**A-4 如果你更想点界面：** GUI → 插件（Plugins）→ 安装/从文件安装 → 选 `dsh-review-gate-0.1.29.tgz`。不同版本这页的文案略有差别，效果与 A-1 等价。
 
 ---
 
 ## 3. 方式 B：手工部署（没有插件管理器 / 想完全离线）
 
-1. 解压 `dsh-review-gate-0.1.28.tgz`（就是个 tar.gz），把里面的 `package/` 目录整份拷成：
+1. 解压 `dsh-review-gate-0.1.29.tgz`（就是个 tar.gz），把里面的 `package/` 目录整份拷成：
 
    ```
    <PROFILE>\node_modules\dsh-review-gate\
@@ -81,14 +81,14 @@ plugin_manager install_bundle  target="D:\plugins\dsh-review-gate-0.1.28.tgz"
    └── icon.svg
    ```
 
-   Windows 上 `tar -xzf dsh-review-gate-0.1.28.tgz`（Win10+ 自带 tar），或 7-Zip 解两遍。
+   Windows 上 `tar -xzf dsh-review-gate-0.1.29.tgz`（Win10+ 自带 tar），或 7-Zip 解两遍。
 
 2. 编辑 `<PROFILE>\package.json`，加两处：
 
    ```jsonc
    {
      "dependencies": {
-       "dsh-review-gate": "file:D:/plugins/dsh-review-gate-0.1.28.tgz"   // 或 "link:D:/.../dsh-review-gate"
+       "dsh-review-gate": "file:D:/plugins/dsh-review-gate-0.1.29.tgz"   // 或 "link:D:/.../dsh-review-gate"
      },
      "dsh": {
        "profile": {

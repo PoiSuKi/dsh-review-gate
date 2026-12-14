@@ -170,6 +170,7 @@ const {
 	carriedFindings,
 	isWriteTool,
 	fileKey,
+	repairBareValues,
 } = scope;
 
 const FENCE = String.fromCharCode(96, 96, 96);
@@ -225,6 +226,28 @@ test('extractJsonBlock 能修好「值没加引号」的报告', () => {
 	// 合法 JSON 不能被修补逻辑改坏
 	const clean = `${FENCE}json\n{"verdict":"pass","findings":[{"id":"P2-1","severity":"P2","title":"t","detail":"含 \\" 引号"}]}\n${FENCE}`;
 	assert.equal(extractJsonBlock(clean)?.findings[0].detail, '含 " 引号');
+});
+
+test('repairBareValues：跳过空白判定，成对花括号不截断', () => {
+	// 合法值冒号后带空格：不能被当成裸值重新加引号（会变成 "\"合法标题\""）
+	const spaced = '{"verdict":"fail","findings":[{"id":"P1-1","title": "合法标题","detail":裸值含中文,"suggestion":"x","status":"open"}]}';
+	const fixed = JSON.parse(repairBareValues(spaced));
+	assert.equal(fixed.findings[0].title, '合法标题');
+	assert.equal(fixed.findings[0].detail, '裸值含中文');
+	// 裸值里出现成对花括号：遇到第一个 } 就收尾会把值截断，整份 JSON 仍非法
+	const braced = '{"verdict":"fail","findings":[{"id":"P1-1","detail":用 {a} 包起来,"suggestion":"x","status":"open"}]}';
+	const parsed = JSON.parse(repairBareValues(braced));
+	assert.equal(parsed.findings[0].detail, '用 {a} 包起来');
+	// 合法的 true / null 不能被当成裸值
+	const literals = '{"verdict":"fail","findings":[{"id":"P1-1","a":true,"b":null,"c":-1,"d":0.5,"title":"t","status":"open"}]}';
+	assert.deepEqual(JSON.parse(repairBareValues(literals)).findings[0].a, true);
+	assert.equal(JSON.parse(repairBareValues(literals)).findings[0].b, null);
+});
+
+test('isWriteTool：带前缀的 create_file 也要认', () => {
+	assert.equal(isWriteTool('dsh_create_file'), true);
+	assert.equal(isWriteTool('mcp__fs__create_file'), true);
+	assert.equal(isWriteTool('createfile'), true);
 });
 
 test('parseBlockOn：没设置过也要有默认阻断等级', () => {
