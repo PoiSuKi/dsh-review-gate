@@ -266,7 +266,8 @@ window.__ModuleLoader__.load({
 			);
 		}
 
-		function GateCard({ gate, onRun, onAbort, running }) {
+		function GateCard({ gate, onRun, onAbort, running, t }) {
+			const tx = t ?? ((key) => key);
 			const records = Array.isArray(gate?.records) ? gate.records : [];
 			return h(
 				'div',
@@ -275,38 +276,71 @@ window.__ModuleLoader__.load({
 					'div',
 					{ style: row },
 					h(PhaseBadge, { phase: gate?.phase }),
-					h('span', { style: { fontSize: 12, opacity: 0.7 } }, `第 ${gate?.round ?? 0}/${gate?.maxRounds ?? 3} 轮`),
+					h('span', { style: { fontSize: 12, opacity: 0.7 } }, `${gate?.round ?? 0}/${gate?.maxRounds ?? 3} ${tx('roundOf')}`),
 					h(Counts, { counts: gate?.counts }),
-					h('span', { style: { fontSize: 11, opacity: 0.5 } }, `更新 ${fmtTime(gate?.updatedAt)}`),
-					gate?.inflight ? h('span', { style: { fontSize: 11, color: '#2f6feb' } }, '● 进行中') : null,
+					h('span', { style: { fontSize: 11, opacity: 0.5 } }, `${tx('updated')} ${fmtTime(gate?.updatedAt)}`),
+					gate?.inflight ? h('span', { style: { fontSize: 11, color: '#2f6feb' } }, tx('running')) : null,
 					h('span', { style: { flex: 1 } }),
-					h('button', { style: buttonStyle, onClick: () => onRun?.(gate?.rootSessionId, false), disabled: running }, '立即审查'),
-					h('button', { style: buttonStyle, onClick: () => onRun?.(gate?.rootSessionId, true), disabled: running }, '重开闸门'),
-					gate?.inflight ? h('button', { style: buttonStyle, onClick: () => onAbort?.(gate?.rootSessionId) }, '中止') : null,
+					h(
+						'button',
+						{
+							style: buttonStyle,
+							onClick: () => onRun?.(gate?.rootSessionId, false),
+							disabled: running || Boolean(gate?.inflight),
+							title: gate?.inflight ? '审查进行中，等这一轮结束' : undefined,
+						},
+						tx('run'),
+					),
+					h(
+						'button',
+						{
+							style: buttonStyle,
+							onClick: () => onRun?.(gate?.rootSessionId, true),
+							disabled: running || Boolean(gate?.inflight),
+							title: gate?.inflight ? '审查进行中，等这一轮结束' : undefined,
+						},
+						tx('reset'),
+					),
+					gate?.inflight ? h('button', { style: buttonStyle, onClick: () => onAbort?.(gate?.rootSessionId) }, tx('abort')) : null,
 				),
 				h(
 					'div',
 					{ style: muted },
-					`审查模型：${gate?.model ? `${gate.model.provider}/${gate.model.model}${gate.model.reasoningEffort ? ` · ${gate.model.reasoningEffort}` : ''}${gate.model.auto ? `（自动：${gate.model.source ?? '跟随本会话'}）` : ''}` : '未派遣'}`,
+					`${tx('model')}：${gate?.model ? `${gate.model.provider}/${gate.model.model}${gate.model.reasoningEffort ? ` · ${gate.model.reasoningEffort}` : ''}${gate.model.auto ? `（自动：${gate.model.source ?? '跟随本会话'}）` : ''}` : tx('notDispatched')}`,
 				),
-				gate?.lastError ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `最近错误：${gate.lastError}`) : null,
+				gate?.lastError ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `${tx('lastError')}：${gate.lastError}`) : null,
+				gate?.holdUntilManual
+					? h('div', { style: { fontSize: 12, color: '#b7791f' } }, '已按「中止」暂停：不会自动派遣，点「立即审查」继续。')
+					: null,
 				Array.isArray(gate?.scope) && gate.scope.length > 0
 					? h(
 						'details',
 						{},
-						h('summary', { style: { ...muted, cursor: 'pointer' } }, `本轮审查范围（${gate.scope.length} 个文件）`),
+						h('summary', { style: { ...muted, cursor: 'pointer' } }, `${tx('scope')}（${gate.scope.length}）`),
 						h('div', { style: { ...muted, fontFamily: 'ui-monospace, monospace', marginTop: 4 } }, gate.scope.join('\n')),
 					)
 					: null,
 				Array.isArray(gate?.dirtyFiles) && gate.dirtyFiles.length > 0
-					? h('div', { style: muted }, `待审改动：${gate.dirtyFiles.length} 个文件 · ${gate.dirtyFiles.slice(0, 4).join('、')}${gate.dirtyFiles.length > 4 ? ' …' : ''}`)
+					? h('div', { style: muted }, `${tx('dirty')}：${gate.dirtyFiles.length} · ${gate.dirtyFiles.slice(0, 4).join('、')}${gate.dirtyFiles.length > 4 ? ' …' : ''}`)
+					: null,
+				gate?.stateFile
+					? h(
+						'details',
+						{},
+						h('summary', { style: { ...muted, cursor: 'pointer' } }, tx('storage')),
+						h(
+							'div',
+							{ style: { ...muted, fontFamily: 'ui-monospace, monospace', marginTop: 4, wordBreak: 'break-all' } },
+							`state：${gate.stateFile}${typeof gate.scopeStatSize === 'number' ? `（mtime 快照 ${gate.scopeStatSize} 个）` : ''}`,
+						),
+					)
 					: null,
 				h(Findings, { findings: gate?.findings }),
 				records.length > 0
 					? h(
 						'details',
 						{},
-						h('summary', { style: { ...muted, cursor: 'pointer' } }, `历史轮次（${records.length}）`),
+						h('summary', { style: { ...muted, cursor: 'pointer' } }, `${tx('history')}（${records.length}）`),
 						records
 							.slice()
 							.reverse()
@@ -337,16 +371,21 @@ window.__ModuleLoader__.load({
 			);
 		}
 
-		function GateModal({ sessionId, data, error, notice, onClose, onRun, onAbort }) {
+		function GateModal({ sessionId, data, error, notice, onClose, onRun, onAbort, t }) {
+			const tx = t ?? ((key) => key);
 			const gates = Array.isArray(data?.gates) ? data.gates : [];
 			const closeRef = React.useRef(null);
+			// 关闭回调走 ref：`onClose` 每次渲染都是新闭包，写进依赖会让 effect 每轮重跑，
+			// 而轮询 1.5 秒就重渲染一次 —— 焦点会被反复抢回「关闭」按钮，键盘用户没法操作。
+			const onCloseRef = React.useRef(onClose);
+			onCloseRef.current = onClose;
 			// 键盘可关闭：浮层盖住整个视口后，只有 Esc / 关闭按钮两条出路，
 			// 否则键盘用户会被困在里面（遮罩点击对键盘不可达）。
 			React.useEffect(() => {
 				const onKey = (event) => {
 					if (event.key !== 'Escape') return;
 					event.stopPropagation();
-					onClose?.();
+					onCloseRef.current?.();
 				};
 				if (typeof window !== 'undefined') window.addEventListener('keydown', onKey, true);
 				try {
@@ -357,7 +396,7 @@ window.__ModuleLoader__.load({
 				return () => {
 					if (typeof window !== 'undefined') window.removeEventListener('keydown', onKey, true);
 				};
-			}, [onClose]);
+			}, []);
 			const node = h(
 				'div',
 				{
@@ -396,22 +435,22 @@ window.__ModuleLoader__.load({
 					h(
 						'div',
 						{ style: { ...row, marginBottom: 12 } },
-						h('strong', { style: { fontSize: 14 } }, '交付前独立审查'),
+						h('strong', { style: { fontSize: 14 } }, tx('title')),
 						h('span', { style: { ...muted, flex: 1 } }, `会话 ${String(sessionId ?? '').slice(0, 12)}…`),
-						h('button', { ref: closeRef, style: buttonStyle, onClick: onClose }, '关闭'),
+						h('button', { ref: closeRef, style: buttonStyle, onClick: onClose }, tx('close')),
 					),
 					notice
 						? h('div', { style: { fontSize: 12, color: '#c0392b', marginBottom: 8 } }, notice)
 						: null,
 					error && !data ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `读取失败：${error}`) : null,
 					gates.length === 0
-						? h('div', { style: muted }, '这个会话还没有审查记录。主 agent 派出子 agent 写完代码、本轮结束后会自动开始第一轮审查；也可以点下面的按钮手动跑一轮。')
-						: gates.map((gate) => h(GateCard, { key: gate.rootSessionId, gate, onRun, onAbort })),
+						? h('div', { style: muted }, tx('empty'))
+						: gates.map((gate) => h(GateCard, { key: gate.rootSessionId, gate, onRun, onAbort, t: tx })),
 					h(
 						'div',
 						{ style: { ...row, marginTop: 8 } },
-						h('button', { style: buttonStyle, onClick: () => onRun?.(sessionId, false) }, '立即审查'),
-						h('button', { style: buttonStyle, onClick: () => onRun?.(sessionId, true) }, '重开闸门（清空历史问题）'),
+						h('button', { style: buttonStyle, onClick: () => onRun?.(sessionId, false) }, tx('run')),
+						h('button', { style: buttonStyle, onClick: () => onRun?.(sessionId, true) }, `${tx('reset')}（${tx('clearHistory')}）`),
 					),
 				),
 			);
@@ -425,6 +464,7 @@ window.__ModuleLoader__.load({
 		 * 点开是浮层 —— 逐条 P0/P1/P2、历史轮次、手动触发与中止都在里面。
 		 */
 		function GateEntry(props) {
+			const tx = props?.t ?? ((key) => key);
 			// 头部槽位的 props 形状在不同 Host 版本上不完全一致，逐个兜底；
 			// 都取不到时留空，state 路由会退化成「全局最近一个闸门」，仍然可用。
 			const sessionId = props?.sessionId ?? props?.session?.id ?? props?.activeSessionId ?? undefined;
@@ -446,7 +486,12 @@ window.__ModuleLoader__.load({
 					: '';
 
 			const run = async (target, reset) => {
-				if (!target) return;
+				if (!target) {
+					// 头部槽位没给会话 id（不同 Host 版本差异）时，按钮点了要有反馈，
+					// 否则就是又一次「点了没反应」。
+					setNotice(tx('noSession'));
+					return;
+				}
 				setBusy(true);
 				setNotice('');
 				try {
@@ -475,7 +520,7 @@ window.__ModuleLoader__.load({
 					'button',
 					{
 						type: 'button',
-						title: `交付前独立审查 · ${info.label}${gate?.model ? ` · ${gate.model.provider}/${gate.model.model}` : ''}`,
+						title: `${tx('title')} · ${info.label}${gate?.model ? ` · ${gate.model.provider}/${gate.model.model}` : ''}`,
 						onClick: () => setOpen((value) => !value),
 						style: {
 							font: 'inherit',
@@ -495,7 +540,7 @@ window.__ModuleLoader__.load({
 						},
 					},
 					h('span', { style: { width: 7, height: 7, borderRadius: 999, background: info.color, opacity: phase === 'idle' ? 0.45 : 1 } }),
-					`审查${suffix}`,
+					(suffix === '' ? tx('entryIdle') : `${tx('entryIdle')} ${suffix}`),
 				),
 				open
 					? h(GateModal, {
@@ -510,6 +555,7 @@ window.__ModuleLoader__.load({
 						onAbort: (target) => {
 							void abort(target);
 						},
+						t: tx,
 					})
 					: null,
 			);
@@ -523,6 +569,8 @@ window.__ModuleLoader__.load({
 			const [notice, setNotice] = React.useState('');
 			const [busy, setBusy] = React.useState(false);
 			const [draft, setDraft] = React.useState(null);
+			// 「最多复审」是受控输入：服务端会钳到 1–6，草稿要能跟着回写。
+			const [roundsDraft, setRoundsDraft] = React.useState('3');
 			const [efforts, setEfforts] = React.useState([]);
 			const [effortNote, setEffortNote] = React.useState('');
 
@@ -535,6 +583,7 @@ window.__ModuleLoader__.load({
 						if (!alive) return;
 						setSettings(data);
 						setDraft(data?.values?.prompt ?? '');
+						setRoundsDraft(String(data?.values?.maxRounds ?? 3));
 					})
 					.catch((error2) => {
 						if (alive) setError(error2?.message ?? String(error2));
@@ -545,6 +594,10 @@ window.__ModuleLoader__.load({
 			}, []);
 
 			const values = settings?.values ?? {};
+			// 服务端值变了（别处改设置 / 保存后被钳制）就同步草稿，避免输入框显示旧值。
+			React.useEffect(() => {
+				setRoundsDraft(String(values.maxRounds ?? 3));
+			}, [values.maxRounds]);
 			const catalog = Array.isArray(settings?.catalog) ? settings.catalog : [];
 			const providerRow = catalog.find((rowItem) => rowItem.id === values.provider) ?? undefined;
 			const modelRow = providerRow?.models?.find((item) => item.id === values.model);
@@ -594,10 +647,13 @@ window.__ModuleLoader__.load({
 
 			const runFromSettings = async (sessionId, reset) => {
 				if (!sessionId) return;
+				setBusy(true);
 				try {
 					await postJson('/api/review-gate/run', { sessionId, reset: reset === true });
 				} catch (error2) {
 					setError(error2?.message ?? String(error2));
+				} finally {
+					setBusy(false);
 				}
 			};
 			const abortFromSettings = async (sessionId) => {
@@ -808,10 +864,14 @@ window.__ModuleLoader__.load({
 							min: 1,
 							max: 6,
 							style: { ...inputStyle, minWidth: 70 },
-							defaultValue: values.maxRounds ?? 3,
+							// 受控：服务端会把 10 钳成 6、空值钳成 3，非受控输入框会一直显示用户敲的原值。
+							value: String(roundsDraft),
 							disabled: busy,
-							onBlur: (event) => {
-								void save({ maxRounds: Number(event.target.value) || 3 }, '复审轮数已保存');
+							onChange: (event) => setRoundsDraft(event.target.value),
+							onBlur: async () => {
+								const saved = await save({ maxRounds: Number(roundsDraft) || 3 }, '复审轮数已保存');
+								// 服务端钳制后的值回写输入框，避免「显示 10、实际 6」。
+								if (saved && saved.values) setRoundsDraft(String(saved.values.maxRounds ?? 3));
 							},
 						}),
 						h('span', { style: muted }, '轮（1–6）。到上限仍有阻断问题就标记「已阻塞」并停止自动复审'),
@@ -907,6 +967,24 @@ window.__ModuleLoader__.load({
 		const zh = {
 			nav: '交付前审查',
 			title: '交付前独立审查',
+			close: '关闭',
+			run: '立即审查',
+			reset: '重开闸门',
+			clearHistory: '清空历史问题',
+			abort: '中止',
+			running: '● 进行中',
+			roundOf: '轮',
+			updated: '更新',
+			model: '审查模型',
+			notDispatched: '未派遣',
+			lastError: '最近错误',
+			dirty: '待审改动',
+			storage: '状态与流水账',
+			history: '历史轮次',
+			scope: '本轮审查范围',
+			entryIdle: '审查',
+			noSession: '这个入口没拿到会话 id，请到「设置 → 交付前审查」的审查进度区触发。',
+			empty: '这个会话还没有审查记录。主 agent 写完代码、本轮结束后会自动开始第一轮审查；也可以点下面的按钮手动跑一轮。',
 			intro:
 				'派出子 agent 写完代码后，插件用下面选定的模型**另派一个独立会话**做代码审查（逻辑/功能/安全/BUG/UI 全量），' +
 				'按 P0/P1/P2 分级回传给当前会话的 agent；主 agent 改完、本轮结束自动复审，直到没有阻断问题或到达轮数上限。' +
@@ -916,6 +994,24 @@ window.__ModuleLoader__.load({
 		const en = {
 			nav: 'Pre-delivery review',
 			title: 'Pre-delivery review',
+			close: 'Close',
+			run: 'Review now',
+			reset: 'Reset gate',
+			clearHistory: 'clear history',
+			abort: 'Abort',
+			running: '● running',
+			roundOf: 'round',
+			updated: 'updated',
+			model: 'Review model',
+			notDispatched: 'not dispatched',
+			lastError: 'Last error',
+			dirty: 'Pending changes',
+			storage: 'State & journal',
+			history: 'History',
+			scope: 'Review scope',
+			entryIdle: 'Review',
+			noSession: 'This entry did not receive a session id. Trigger it from Settings → Pre-delivery review.',
+			empty: 'No review record in this session yet. The first round starts automatically when a turn ends after code was written; you can also start one manually below.',
 			intro:
 				'After a subagent writes code, the plugin dispatches a separate review agent on the model selected below ' +
 				'(independent context, not a fork). Findings are graded P0/P1/P2 and delivered back to the session agent, ' +

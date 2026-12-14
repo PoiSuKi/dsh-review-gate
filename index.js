@@ -19,8 +19,9 @@
  */
 
 import z from '@deepseek-ai/schemastery';
-import { appendFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
+import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_PROMPT, RECHECK_BLOCK, REPORT_CONTRACT } from './prompt-default.mjs';
 
@@ -28,11 +29,59 @@ import { DEFAULT_PROMPT, RECHECK_BLOCK, REPORT_CONTRACT } from './prompt-default
  * 本地流水账：插件在 Host 进程里跑，UI 的 `/api/review-gate/*` 需要浏览器鉴权，
  * 排障时（尤其是「为什么没触发」）直接看这个文件最快。超过 512KB 就整份重写。
  */
-const JOURNAL_PATH = join(dirname(fileURLToPath(import.meta.url)), 'review-gate.journal.jsonl');
+/**
+ * 数据目录：流水账与闸门状态都放这里。
+ *
+ * **不能放插件目录**。装新版本时 `plugin_manager` 会整份替换
+ * `node_modules/dsh-review-gate`，写在里面的状态文件连同一轮待审清单一起消失——
+ * 这本身也是「改完代码插件没反应」的一个来源。改为放在 profile 下的
+ * `.dsh-review-gate/`（`DSH_PROFILE_DIR` 由宿主注入），退回用户目录，
+ * 最后才退回插件目录（只读安装时的兜底）。
+ */
+const DATA_DIR = (() => {
+	// 宿主进程里 `DSH_PROFILE_DIR` 不一定注入，`DSH_HOME` 更可靠（两者都指向 .dsh 树）。
+	const profile = process.env.DSH_PROFILE_DIR;
+	if (profile && profile.length > 0) return join(profile, '.dsh-review-gate');
+	const home = process.env.DSH_HOME;
+	if (home && home.length > 0) return join(home, 'review-gate');
+	const fallback = process.env.USERPROFILE ?? process.env.HOME ?? homedir();
+	return join(fallback, '.dsh', 'review-gate');
+})();
+
+/** 本地流水账：排障时（尤其「为什么没触发」）直接看这个文件最快。超过 512KB 整份重写。 */
+const JOURNAL_PATH = join(DATA_DIR, 'journal.jsonl');
+
+/**
+ * 闸门状态落盘。
+ *
+ * 以前 `dirty` / `phase` / 轮次全在内存里，插件一重载（装新版本、宿主重启、HMR）
+ * 就全部清零：刚写好的代码没人记得要审，正在复审的闸门回到 `idle`，
+ * 界面上表现为「明明改过代码却什么都没发生」。落一份 JSON，重载后原样接管
+ * （待审文件、轮次、上一轮清单都在），代价只有几百字节。
+ */
+const STATE_FILE = join(DATA_DIR, 'state.json');
+
+/**
+ * 报告解析失败时把原文落盘。
+ *
+ * 「没解析出结论」时最需要的就是原文：模型可能写了畸形 JSON、也可能被 maxTokens 截断。
+ * 只留字符数毫无用处 —— 这次 0.1.11 在真机上翻车，就是因为日志里只有 `28684 字符`。
+ */
+function saveReport(reviewId, texts) {
+	try {
+		mkdirSync(join(DATA_DIR, 'reports'), { recursive: true });
+		const file = join(DATA_DIR, 'reports', `${String(reviewId).replace(/[^\w.-]+/gu, '_')}.txt`);
+		writeFileSync(file, texts.map((text, index) => `===== reviewer ${index + 1} =====\n${text}`).join('\n\n'), 'utf8');
+		return file;
+	} catch {
+		return undefined;
+	}
+}
 
 /** 写一行流水账；失败静默（不能让日志拖垮审查）。 */
 function journal(kind, data) {
 	try {
+		mkdirSync(DATA_DIR, { recursive: true });
 		if (statSync(JOURNAL_PATH, { throwIfNoEntry: false })?.size > 512 * 1024) writeFileSync(JOURNAL_PATH, '');
 		appendFileSync(JOURNAL_PATH, `${JSON.stringify({ at: new Date().toISOString(), kind, ...data })}\n`, 'utf8');
 	} catch {
@@ -267,54 +316,12 @@ function textOf(blocks) {
  * 包起来，围栏就匹配不到——这时退化成「从后往前找能配平的 JSON 对象」，否则闸门会把
  * 一份满是 P0 的报告误判成「通过」。
  */
-function extractJsonBlock(text) {
-	if (typeof text !== 'string') return undefined;
-	const blocks = [...text.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/gu)];
-	// 只认「最后一个」围栏块，且必须有 findings / verdict 之一、不能是数组。
-	// 复审提示里会回显上一轮的问题数组，正文里也可能贴出任意对象 ——
-	// 一旦允许回退到更早的块，就等于拿别人的 JSON 当结论，会把 fail 判成 pass。
-	if (blocks.length > 0) {
-		const raw = blocks[blocks.length - 1][1].trim();
-		try {
-			const parsed = JSON.parse(raw);
-			if (
-				parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-				&& (parsed.findings !== undefined || parsed.verdict !== undefined)
-			) return parsed;
-		} catch {
-			// 最后一个块不是合法 JSON：直接判 unparsed。
-		}
-		// 有围栏块就以它为准，绝不进正文兜底 —— 兜底会扫到更早的围栏块，
-		// 那里可能是复审回显的旧结论，也可能是提示词里的格式示例。
-		return undefined;
-	}
-	// 兜底：正文里裸露的对象（只认看起来像审查结论的那些）。
-	const anchors = ['"findings"', '"verdict"', '"reviewId"'];
-	let from = text.length;
-	for (let attempt = 0; attempt < 24; attempt += 1) {
-		let anchor = -1;
-		for (const needle of anchors) anchor = Math.max(anchor, text.lastIndexOf(needle, from));
-		if (anchor < 0) break;
-		let start = text.lastIndexOf('{', anchor);
-		while (start >= 0) {
-			const candidate = sliceBalancedObject(text, start);
-			if (candidate) {
-				try {
-					const parsed = JSON.parse(candidate);
-					if (parsed && typeof parsed === 'object' && (parsed.findings !== undefined || parsed.verdict !== undefined)) return parsed;
-				} catch {
-					// 继续往前缩。
-				}
-			}
-			start = text.lastIndexOf('{', start - 1);
-		}
-		from = anchor - 1;
-		if (from <= 0) break;
-	}
-	return undefined;
-}
-
-/** 从 start 处的 `{` 起，按括号配平切出一个候选对象（跳过字符串内的括号）。 */
+/**
+ * 从 `start` 处的 `{` 开始截取一个括号配平的 JSON 对象。
+ *
+ * 跳过字符串内部的花括号（`{"detail":"用 {} 包起来"}` 这种），也跳过转义引号。
+ * 截不出来（被 maxTokens 截断）返回 undefined —— 由调用方决定是否再往前找起点。
+ */
 function sliceBalancedObject(text, start) {
 	let depth = 0;
 	let inString = false;
@@ -335,6 +342,50 @@ function sliceBalancedObject(text, start) {
 		else if (ch === '}') {
 			depth -= 1;
 			if (depth === 0) return text.slice(start, i + 1);
+		}
+	}
+	return undefined;
+}
+
+/**
+ * 一份 JSON 能不能当审查结论用。
+ *
+ * 只认对象（数组多半是复审提示里回显的旧问题清单），且必须带 `findings` / `verdict` 之一。
+ */
+function looksLikeReport(parsed) {
+	return Boolean(
+		parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+		&& (parsed.findings !== undefined || parsed.verdict !== undefined),
+	);
+}
+
+/**
+ * 从审查员输出里抠出结论 JSON。
+ *
+ * 报告正文（`detail` / `suggestion`）经常内嵌 ``` 代码片段，这些片段会把「最后一对围栏」
+ * 切坏 —— 模型写 `\`\`\`js` 时那个围栏本身就成了「最后一个块的开始」，于是朴素做法
+ * 拿到的是一段半截文本，整轮被误判成「报告无法解析」（0.1.11 在真机上就这么翻车过）。
+ *
+ * 现在的做法：把所有可能的起点（每个围栏的正文起点 + 每个 `{`）**从后往前**逐个试着
+ * 配平解析，第一个通过 `looksLikeReport` 的对象就是结论。从后往前保证拿到的是本轮结论，
+ * 而不是复审提示里回显的旧清单；配平解析能容忍字符串里的花括号与嵌套片段。
+ */
+function extractJsonBlock(text) {
+	if (typeof text !== 'string') return undefined;
+	const starts = new Set();
+	// 用字符类写三个反引号：源码里不留裸反引号，切函数做单测时不会被误判成模板字符串。
+	for (const match of text.matchAll(/[\u0060]{3}[ \t]*(?:json|JSON)?[ \t]*\r?\n?/gu)) starts.add(match.index + match[0].length);
+	// 逐字符找花括号：不用正则，既省一次全文扫描，也免得正则里的 `{` 被误当成控制字符。
+	for (let index = 0; index < text.length; index += 1) if (text.charCodeAt(index) === 123) starts.add(index);
+	const ordered = [...starts].sort((a, b) => b - a);
+	for (const start of ordered.slice(0, 600)) {
+		const candidate = sliceBalancedObject(text, start);
+		if (!candidate) continue;
+		try {
+			const parsed = JSON.parse(candidate);
+			if (looksLikeReport(parsed)) return parsed;
+		} catch {
+			// 这一段不是合法 JSON（半截对象 / 代码片段里的花括号），继续往前找。
 		}
 	}
 	return undefined;
@@ -624,6 +675,31 @@ function createEngine(ctx) {
 		return cursor;
 	};
 
+	/**
+	 * 取根会话 id。`parents` 只在内存里，插件重载（装版本 / HMR / 宿主重启）后正在跑的子 agent
+	 * 会失去父级 —— 它随后的写入会被记到以**子会话 id** 为键的闸门上，主会话空闲时看到
+	 * `dirty.size === 0`，这批改动静默漏审。这里用宿主 `subagents.rootOf(agent)` 兜底并回填。
+	 */
+	const rootSessionOf = (sessionId) => {
+		if (!sessionId) return sessionId;
+		if (parents.has(sessionId)) return rootOf(sessionId);
+		const subagents = service('subagents');
+		if (subagents?.rootOf) {
+			const agent = resolveAgent(service('agents'), sessionId);
+			if (agent) {
+				try {
+					const rootId = String(subagents.rootOf(agent)?.id ?? '');
+					// 根 agent 的 rootOf 是它自己：绝不能写 parents.set(id, id)，
+					// 否则 onAgentStatus 的 `parents.has(id)` 会把主会话的空闲全部丢掉。
+					if (rootId && rootId !== sessionId) parents.set(sessionId, rootId);
+				} catch {
+					// 宿主拒绝（会话已销毁）时保持原行为。
+				}
+			}
+		}
+		return rootOf(sessionId);
+	};
+
 	const gateOf = (rootSessionId) => {
 		let gate = gates.get(rootSessionId);
 		if (!gate) {
@@ -644,6 +720,8 @@ function createEngine(ctx) {
 				// 用户点了「中止」后不再自动重派，直到手动「立即审查」。
 				holdUntilManual: false,
 				blockedNotified: false,
+				// 连续失败轮次：模型持续不吐 JSON / 持续超时时不能无限重烧，>=3 就停手等人工。
+				failStreak: 0,
 				findings: [],
 				counts: { P0: 0, P1: 0, P2: 0 },
 				blockOn: ['P0', 'P1'],
@@ -656,8 +734,12 @@ function createEngine(ctx) {
 			};
 			gates.set(rootSessionId, gate);
 			if (gates.size > MAX_GATES) {
-				const oldest = [...gates.values()].sort((a, b) => a.updatedAt - b.updatedAt)[0];
-				if (oldest && oldest.rootSessionId !== rootSessionId) gates.delete(oldest.rootSessionId);
+				// 只淘汰空闸门：待审改动、上一轮问题、正在跑的轮次、用户按下的「中止」
+				// 都是不能丢的状态，宁可临时超过上限。
+				const victim = [...gates.values()]
+					.filter((item) => item.rootSessionId !== rootSessionId && item.dirty.size === 0 && item.findings.length === 0 && !inflight.has(item.rootSessionId) && !item.holdUntilManual)
+					.sort((a, b) => a.updatedAt - b.updatedAt)[0];
+				if (victim) gates.delete(victim.rootSessionId);
 			}
 		}
 		gate.updatedAt = now();
@@ -666,6 +748,7 @@ function createEngine(ctx) {
 
 	const touch = (gate) => {
 		gate.updatedAt = now();
+		persist();
 	};
 
 	// ------------------------------------------------------------------ 记录写入
@@ -745,11 +828,126 @@ function createEngine(ctx) {
 		return changed;
 	};
 
+	// ------------------------------------------------------------------ 状态落盘
+
+	let persistTimer;
+
+	const serializeGate = (gate) => ({
+		rootSessionId: gate.rootSessionId,
+		phase: gate.phase,
+		round: gate.round,
+		cwd: gate.cwd,
+		dirty: [...gate.dirty],
+		dirtyAt: gate.dirtyAt,
+		fromSubagent: gate.fromSubagent,
+		scope: gate.scope,
+		scopeStat: [...(gate.scopeStat ?? new Map())],
+		failStreak: gate.failStreak ?? 0,
+		findings: gate.findings,
+		counts: gate.counts,
+		blockOn: gate.blockOn,
+		maxRounds: gate.maxRounds,
+		model: gate.model,
+		lastReviewAt: gate.lastReviewAt,
+		lastError: gate.lastError,
+		blockedNotified: gate.blockedNotified,
+		holdUntilManual: gate.holdUntilManual,
+		createdAt: gate.createdAt,
+		updatedAt: gate.updatedAt,
+		// 只留最近几轮：报告全文（reports）不进状态文件，几万字一份，重载后靠 UI 按需取。
+		records: (gate.records ?? []).slice(-MAX_RECORDS_PER_GATE).map((record) => ({
+			...record,
+			reports: [],
+			reportChars: record.reportChars ?? (record.reports ?? []).reduce((sum, text) => sum + String(text ?? '').length, 0),
+		})),
+	});
+
+	const persistNow = () => {
+		persistTimer = undefined;
+		try {
+			mkdirSync(DATA_DIR, { recursive: true });
+			const rows = [...gates.values()].map(serializeGate);
+			writeFileSync(STATE_FILE, JSON.stringify({ version: 1, at: now(), gates: rows }), 'utf8');
+		} catch {
+			// 落盘失败不影响审查本身：最坏情况是重载后丢一次待审清单。
+		}
+	};
+
+	/** 写盘去抖：`touch()` 在一轮里会被调用几十次，没必要每次都写。 */
+	const persist = () => {
+		if (persistTimer !== undefined) return;
+		persistTimer = setTimeout(persistNow, 400);
+		persistTimer?.unref?.();
+	};
+
+	/** 重载后接管上一份状态。形状不认识就当作没有，绝不半信半疑地合并。 */
+	const hydrate = () => {
+		try {
+			hydrateState();
+		} catch (error) {
+			// 状态文件坏了最多是回到「没有待审改动」，绝不能让插件加载失败。
+			journal('hydrate-error', { message: error?.message ?? String(error) });
+		}
+	};
+
+	const hydrateState = () => {
+		let data;
+		try {
+			data = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
+		} catch {
+			return;
+		}
+		if (!data || data.version !== 1 || !Array.isArray(data.gates)) return;
+		for (const row of data.gates) {
+			if (!row?.rootSessionId || gates.has(row.rootSessionId)) continue;
+			// 另一台机器 / 改名 / 临时目录留下的条目在这里剔掉：文件都不在了还挂着待审，
+			// 会让闸门每轮都派遣一次、审查员每次都报告「文件不存在」。
+			const listed = Array.isArray(row.dirty) ? row.dirty : [];
+			// 路径来自工具参数，不受插件控制：ENOTDIR / EACCES / 含 NUL 的路径都会让 statSync 抛出。
+			// hydrate 在 apply 里同步跑，抛在这里就是整个插件不加载（路由与 UI 一起消失）。
+			const existsFile = (file) => {
+				try {
+					return statSync(absOf(row, file), { throwIfNoEntry: false })?.isFile() ?? false;
+				} catch {
+					return false;
+				}
+			};
+			const alive = listed.filter(existsFile);
+			if (alive.length !== listed.length) {
+				journal('hydrate-drop', { rootSessionId: row.rootSessionId, dropped: listed.filter((file) => !alive.includes(file)).slice(0, 10) });
+			}
+			const dirty = new Set(alive);
+			const gate = {
+				...row,
+				dirty,
+				dirtyIndex: new Map([...dirty].map((file) => [pathKey(row, file), file])),
+				scopeStat: new Map(Array.isArray(row.scopeStat) ? row.scopeStat : []),
+				findings: Array.isArray(row.findings) ? row.findings : [],
+				counts: row.counts ?? { P0: 0, P1: 0, P2: 0 },
+				blockOn: Array.isArray(row.blockOn) ? row.blockOn : ['P0', 'P1'],
+				maxRounds: Number(row.maxRounds) > 0 ? Number(row.maxRounds) : DEFAULTS.maxRounds,
+				records: Array.isArray(row.records) ? row.records : [],
+				scope: Array.isArray(row.scope) ? row.scope : [],
+				phase: row.phase === 'reviewing' ? 'failed' : (row.phase ?? 'idle'),
+				// 重载时正在跑的那一轮已经不在了：别让 UI 永远转圈。
+				lastError: row.phase === 'reviewing' ? '插件重载，上一轮审查被中断；该批改动保留，下次空闲自动重试' : row.lastError,
+				recheckTimer: undefined,
+			};
+			if (alive.length !== listed.length) {
+				gate.lastError = `重载时剔除了 ${listed.length - alive.length} 个已不存在的待审文件`;
+			}
+			gates.set(gate.rootSessionId, gate);
+		}
+		journal('hydrate', { gates: gates.size, dirty: [...gates.values()].reduce((sum, gate) => sum + gate.dirty.size, 0) });
+	};
+
+	hydrate();
+
 	const noteWrite = (sessionId, files) => {
 		if (!sessionId || files.length === 0) return;
-		const root = rootOf(sessionId);
-		const gate = gateOf(root);
 		if (reviewerIds.has(sessionId)) return;
+		const root = rootSessionOf(sessionId);
+		const gate = gateOf(root);
 		// 审查范围：默认「只审代码」——写 README / Word / 设计稿这类文件不惊动审查员；
 		// 想连文档一起审就把设置里的 reviewScope 改成 'all'。
 		const scope = readPrefs(ctx).reviewScope;
@@ -930,8 +1128,10 @@ function createEngine(ctx) {
 				gate.findings = record.findings;
 				gate.counts = record.counts;
 			}
+			// 连续失败计数：模型持续不吐 JSON / 持续超时时不能每轮空闲都重烧一次。
+			gate.failStreak = (gate.failStreak ?? 0) + 1;
 			touch(gate);
-			pushLog(`第 ${record.round} 轮失败：${record.error ?? record.stopReason}（该批改动保留，下次空闲自动重试）`);
+			pushLog(`第 ${record.round} 轮失败：${record.error ?? record.stopReason}（该批改动保留，下次空闲自动重试；连续失败 ${gate.failStreak} 次）`);
 			return;
 		}
 
@@ -942,6 +1142,8 @@ function createEngine(ctx) {
 		snapshotScope(gate, record.files);
 		gate.blockedNotified = false;
 		const blocking = gate.blockOn.some((severity) => (record.counts[severity] ?? 0) > 0);
+		gate.failStreak = 0;
+		gate.failStreakNotified = false;
 		if (!blocking) {
 			gate.phase = 'passed';
 		} else if (record.round >= gate.maxRounds) {
@@ -1065,11 +1267,16 @@ function createEngine(ctx) {
 			let results;
 			try {
 				results = await Promise.all(activations.map((activation) => activation.result));
+				// 超时 / 用户中止时 `result` 可能带着半截输出正常 resolve：直接抛真实原因，
+				// 否则会被下面的解析逻辑改写成「没找到可解析的结论 JSON 块」，把人指向错误方向。
+				if (controller.signal.aborted) throw controller.signal.reason ?? new Error('审查被中止');
 			} finally {
 				clearTimeout(timer);
 			}
 
 			const reports = results.map((result) => textOf(result?.output));
+			// 先兜一份原文的路径备用：解析成功也不会写文件，只有真的走投无路才落盘。
+			let reportFile;
 			const findings = [];
 			const seen = new Set();
 			let verdict = 'unknown';
@@ -1131,9 +1338,11 @@ function createEngine(ctx) {
 				verdict = 'unparsed';
 			}
 			if (verdict === 'unparsed') {
-				pushLog(`第 ${round} 轮报告无法解析成结论（原文 ${reports.map((report) => report.length).join('/')} 字符），已阻止放行`);
+				reportFile = saveReport(reviewId, reports);
+				pushLog(`第 ${round} 轮报告无法解析成结论（原文 ${reports.map((report) => report.length).join('/')} 字符）${reportFile ? `，已存到 ${reportFile}` : ''}，已阻止放行`);
 			}
 
+			gate.failStreak = 0;
 			finalizeRound(gate, {
 				id: reviewId,
 				round,
@@ -1145,7 +1354,9 @@ function createEngine(ctx) {
 				verdict,
 				findings,
 				stopReason: verdict === 'unparsed' ? 'error' : stopReason,
-				error: verdict === 'unparsed' ? '审查报告已返回，但没找到可解析的结论 JSON 块；请查看原文并在设置里确认提示词包含 {{reportContract}}。' : undefined,
+				error: verdict === 'unparsed'
+					? `审查报告已返回（${reports.map((report) => report.length).join('/')} 字符），但没解析出结论 JSON${reportFile ? `；原文已存到 ${reportFile}` : ''}。请查看原文，并确认提示词包含 {{reportContract}}。`
+					: undefined,
 				durationMs: now() - startedAt,
 				reports,
 				at: startedAt,
@@ -1263,6 +1474,17 @@ function createEngine(ctx) {
 		if (reviewerIds.has(String(info.id))) return;
 		const root = rootOf(String(info.parentSessionId));
 		const gate = gateOf(root);
+		// 重载期间失去父级的子会话会自建闸门：这里把它名下的改动搬回根闸门，别让它们留在
+		// 一个再也不会有人 idle 的会话上。
+		const childId = String(info.id);
+		const childGate = gates.get(childId);
+		if (childGate && childId !== root) {
+			for (const file of childGate.dirty) addDirty(gate, file);
+			if (childGate.fromSubagent) gate.fromSubagent = true;
+			if (childGate.dirty.size > 0) gate.dirtyAt = Math.max(gate.dirtyAt, childGate.dirtyAt);
+			gates.delete(childId);
+			pushLog(`把 ${childGate.dirty.size} 个误记到子会话的改动搬回主会话闸门`);
+		}
 		touch(gate);
 		// 不在这里派发：等主 agent 这一轮结束（它可能还要接着改），避免审到半成品。
 		if (gate.dirty.size > 0) pushLog('子 agent 完成写入，等主 agent 本轮结束后审查');
@@ -1324,6 +1546,15 @@ function createEngine(ctx) {
 		if (gate.holdUntilManual) return;
 		if (gate.phase === 'idle' || gate.phase === 'passed' || gate.phase === 'failed') {
 			if (gate.dirty.size === 0) return;
+			// 模型持续不吐 JSON / 持续超时：不能每轮空闲都再烧一次（单轮最长 20 分钟，团队模式 ×3）。
+			// 停手并让人看见原因，手动「立即审查」会重置计数。
+			if ((gate.failStreak ?? 0) >= 3) {
+				if (!gate.failStreakNotified) {
+					gate.failStreakNotified = true;
+					pushLog(`连续 ${gate.failStreak} 轮没有产出可解析的结论，已暂停自动复审；请换模型或在设置页手动「立即审查」`);
+				}
+				return;
+			}
 			// 触发只看两件事：① 主 agent 这一轮已经结束（上面 status === 'idle'）；
 			// ② 本轮有还没审过的改动。代码是谁写的（主 agent 自己、还是它派的子 agent）
 			// 默认不作为条件 —— 闸门守的是「交付前」，不是「谁动的笔」。
@@ -1372,6 +1603,11 @@ function createEngine(ctx) {
 				lastReviewAt: gate.lastReviewAt,
 				updatedAt: gate.updatedAt,
 				inflight: inflight.has(gate.rootSessionId),
+				// UI 要能说明两件事：这个闸门是不是被「中止」暂停了，
+				// 以及待审清单有没有被落盘（重载后还能不能接着审）。
+				holdUntilManual: gate.holdUntilManual === true,
+				stateFile: STATE_FILE,
+				scopeStatSize: gate.scopeStat ? gate.scopeStat.size : 0,
 				findings: gate.findings,
 				records: gate.records.slice(-MAX_RECORDS_PER_GATE).map((record) => ({
 					id: record.id,
@@ -1488,14 +1724,16 @@ function createEngine(ctx) {
 		if (pending.has(gate.rootSessionId)) {
 			return Response.json({ ok: false, error: '正在准备本轮审查（解析模型 / 等并发空位），请稍候再点。' }, { status: 409 });
 		}
-		// 手动触发是用户明确的意图：清掉「中止后暂停」的标记。
+		// 手动触发是用户明确的意图：清掉「中止后暂停」与连续失败计数。
 		gate.holdUntilManual = false;
+		gate.failStreak = 0;
 		if (body?.reset === true) {
 			gate.findings = [];
 			gate.counts = { P0: 0, P1: 0, P2: 0 };
 			gate.round = 0;
 			gate.phase = 'idle';
 			gate.blockedNotified = false;
+			gate.failStreakNotified = false;
 		}
 		maybeDispatch(gate, { force: true });
 		return Response.json({ ok: true, rootSessionId: gate.rootSessionId });
@@ -1578,6 +1816,13 @@ function createEngine(ctx) {
 		onSubagentEnd,
 		onAgentStatus,
 		dispose: () => {
+			if (persistTimer !== undefined) {
+				clearTimeout(persistTimer);
+				persistTimer = undefined;
+			}
+			// 卸载前把最新状态落盘：宿主的插件重载就是走这条路径，
+			// 少了这一步，「装个新版本」就等于「把待审清单扔掉」。
+			persistNow();
 			for (const gate of gates.values()) {
 				if (gate.recheckTimer !== undefined) clearTimeout(gate.recheckTimer);
 			}

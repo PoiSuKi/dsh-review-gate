@@ -212,7 +212,36 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.7（当前交付版）
+### 0.1.12（当前交付版）
+
+- **修掉「报告明明是好的，却判成 unparsed」**：`extractJsonBlock()` 旧实现取「最后一对 ``` 之间的文本」，而审查报告的 `detail`/`suggestion` 里常内嵌 ```js 片段——那个围栏成了新的「最后一块」起点，切出来是半截 JSON，`JSON.parse` 必失败。现在收集所有候选起点（每个围栏正文起点 + 每个 `{`），**从后往前**逐个括号配平 + 解析 + 形状校验（对象、非数组、含 `findings`/`verdict`），最多试 600 个起点。
+- **解析失败时原文落盘**：`<数据目录>/reports/<reviewId>.txt`（每位审查员一段），错误文案直接给出路径，不用再去翻会话日志。
+- **超时/中止不再被伪装成「没找到 JSON」**：`results` 取回后先检查 `signal.aborted` 并抛出真实原因。
+- **误记到子会话的改动搬回主会话闸门**：`rootSessionOf()` 用宿主的 `subagents.rootOf(agent)` 兜底并回填 `parents`；`onSubagentEnd` 会把错记在子会话上的 `dirty` 搬回根闸门。顺带修掉「主会话 idle 被丢弃」的隐患（只有 `rootId !== sessionId` 才回填）。
+- **浮层焦点不再每 1.5 秒被抢回「关闭」**：`onClose` 走 `useRef` + effect 依赖 `[]`。
+- 其它：失败连续 3 次后停止自动派遣并在流水账只记一次（`failStreak`）；`hydrate` 拆内外两层 try/catch，`statSync` 的 `ENOTDIR`/`EACCES` 不再让 `apply` 整个失败；闸门淘汰只挑空闸门；`GateCard`/`GateModal`/头部入口的主要文案走 `ctx.locale`（`zh`/`en`），「最多复审」改成受控输入并回显服务端钳制后的值；头部入口拿不到会话 id 时给出提示而不是点了没反应。
+
+### 0.1.11
+
+- **重载时剔除已经不存在的待审文件**：`hydrate()` 逐条 `statSync`，文件不在（换机器、改目录名、临时文件被清理）就不进 `dirty`，并在 `lastError` 与流水账里写明剔除了几个。以前这些幽灵条目会让闸门每轮都派遣一次，审查员每轮都只能报「文件不存在」。
+- **数据目录优先用 `DSH_HOME`**：宿主进程里 `DSH_PROFILE_DIR` 不一定注入，改为 `DSH_PROFILE_DIR` → `DSH_HOME/review-gate` → `%USERPROFILE%\.dsh\review-gate` 三级回退，避免同一台机器上出现两份状态。
+- 浮层「状态与流水账」里可以直接看到 `state` 文件位置与 mtime 快照数量，排障不用再翻插件目录。
+
+### 0.1.10
+
+- **状态与流水账搬出插件目录**：0.1.8 把 `review-gate.state.json` 写在包目录里，而 `plugin_manager` 装新版本时会**整份替换** `node_modules/dsh-review-gate`——状态文件连同一轮待审清单一起被删掉，等于重载又清零。现在统一放在 `<DSH_PROFILE_DIR>/.dsh-review-gate/`（`journal.jsonl` + `state.json`，`mkdirSync` 递归建目录），退回 `%USERPROFILE%\.dsh\review-gate`，最后才退回插件目录。升级、重启、重装都不再丢待审清单。
+
+### 0.1.9
+
+- **状态里带上「为什么没动」**：`/api/review-gate/state` 的每个闸门新增 `holdUntilManual`（是否被「中止」暂停）、`stateFile`（状态落盘位置）、`scopeStatSize`（有多少送审文件带 mtime 快照），浮层在暂停时显示「已按『中止』暂停：不会自动派遣，点『立即审查』继续」——排障时不用再猜。
+- 0.1.8 的状态落盘在这一版继续沿用，重载后直接接管。
+
+### 0.1.8
+
+- **闸门状态落盘，重载不再清零**：`dirty` / `phase` / 轮次 / 上一轮清单以前只存在内存里，装新版本、宿主重启、插件重载之后全丢——表现为「刚改完代码，插件什么都没做」，或者复审中的闸门无提示回到 `idle`。现在状态写进插件目录旁的 `review-gate.state.json`（`writeFileSync` 去抖 400ms，卸载时同步落盘），启动时 `hydrate()` 原样接管；正在跑的那一轮在重载后标成 `failed` 并写 `lastError`「插件重载，上一轮审查被中断；该批改动保留，下次空闲自动重试」，不会让 UI 一直转圈。
+- 状态文件只保留每轮摘要（`reports` 不落盘，`reportChars` 记长度），几百字节量级；解析失败或版本不认识就当作没有，不做半信半疑的合并。
+
+### 0.1.7
 
 - **失败的写文件调用不再算改动**：宿主对抛错/被拒的工具同样会走 `tools/post-execute`（"thrown tools still reach this waterfall as errors"）。沙箱拒绝、`apply_patch` 任一 hunk 不匹配整份被拒、`edit` 的 `old_string` 不存在——这三种情况一个字节都没落地，以前却会进 `dirty`，凭空触发审查，`awaiting-fix` 阶段还会连续白烧复审直到 `blocked`。现在监听器先看 `result.isError`，失败只记一行日志（每条工具一次）（P1-1，第 4 轮）。
 - **shell 改文件也能进闸门**：`win_bash` / `bash` / `pwsh` 里跑 `sed -i`、`git apply`、`prettier --write`、代码生成器时，参数里没有文件路径，工具事件看不见。现在每轮成功审查后对送审文件做 `mtime`/`size` 快照，`awaiting-fix` 阶段发现「没记录到新写入但磁盘变了」就把这些文件放回待审并继续复审，闸门不会再永久卡在「待修改」（P1-2，第 4 轮）。
