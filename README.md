@@ -212,7 +212,15 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.21（当前交付版）
+### 0.1.22（当前交付版）
+
+第 14 轮复审（verdict **pass**，P0 0 / P1 0 / P2 2，上一轮 9 条全部 fixed）后的收尾：
+
+- **P2：裸 JSON 报告首键前缀过长时被解析预筛跳过**（`extractJsonBlock`）。预筛原先要求左花括号之后 200 字符内出现 `"findings"` 或 `"verdict"`；审查员不按契约顺序写、把 400 字符的 `summary` 放在最前面且没加围栏时，围栏路径没有起点、花括号路径又被预筛跳过，整轮被判成「无法解析」，提示词还被指成嫌疑对象。现在改为「起点之后 2000 字符内用 `indexOf` 找到键名即可」，并加了一条回归断言。
+- **P2：团队并发预检在 `try` 之外**，`capacityOf` 抛错会跳过 `finally` 里的 `inflight.delete`，闸门永远停在「进行中」，只能重载恢复。预检就地包了 try/catch。
+- 测试：`node --test` 11/11。
+
+### 0.1.21
 
 第 13 轮复审（P0 0 / P1 1 / P2 9）后的修复：
 

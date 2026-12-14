@@ -181,6 +181,10 @@ test('extractJsonBlock 认得内嵌代码围栏的真实报告', () => {
 
 test('extractJsonBlock 认裸 JSON，拒数组与半截对象', () => {
 	assert.equal(extractJsonBlock('审查完毕。\n{"verdict":"pass","findings":[]}')?.verdict, 'pass');
+	// 首键前缀很长（审查员把 summary 写最前面）且没有围栏：预筛窗口必须覆盖到键名，
+	// 否则整轮会被判成「无法解析」，排障方向还会被指到提示词上。
+	const longPrefix = `{"summary":"${'x'.repeat(400)}","reviewId":"rg-1","verdict":"fail","counts":{"P0":0,"P1":1,"P2":0},"findings":[{"id":"P1-1","severity":"P1","title":"t"}]}`;
+	assert.equal(extractJsonBlock(`报告：\n${longPrefix}`)?.verdict, 'fail');
 	assert.equal(extractJsonBlock(`${FENCE}json\n[{"id":"P1-1"}]\n${FENCE}`), undefined);
 	assert.equal(extractJsonBlock(`${FENCE}json\n{"verdict":"fail","findings":[{"id":}]}\n${FENCE}`), undefined);
 	assert.equal(extractJsonBlock('看起来没问题。'), undefined);

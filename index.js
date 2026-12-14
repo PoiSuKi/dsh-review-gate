@@ -480,11 +480,20 @@ function extractJsonBlock(text) {
 	// 预筛：一份 28k 字符、满是代码片段却没给结论的报告有几千个左花括号，每个都从该点
 	// 扫到文末是 O(n²)（≈1.4 亿次字符比较），而且同步跑在宿主主线程上 —— 那段时间
 	// 所有工具调用和 UI 轮询都被卡住。结论对象的键一定出现在对象开头，扫不到的直接跳过。
+	// 预筛的窗口不能只看固定 200 字符：审查员不按契约顺序写、把 `summary` 之类
+	// 长字段放在最前面（且没用 json 围栏）时，键名会落在窗口之外，整轮被误判成
+	// 「无法解析」，还把排障方向指向提示词。这里按「起点之后一段范围内有没有键名」判断。
+	const nearKey = (start) => {
+		for (const key of ['"findings"', '"verdict"']) {
+			const at = text.indexOf(key, start);
+			if (at >= 0 && at < start + 2000) return true;
+		}
+		return false;
+	};
 	let tried = 0;
 	for (const start of ordered) {
 		if (tried >= 400) break;
-		const head = text.slice(start, start + 200);
-		if (!head.includes('"findings"') && !head.includes('"verdict"')) continue;
+		if (!nearKey(start)) continue;
 		tried += 1;
 		const parsed = tryStart(start);
 		if (parsed) return parsed;
@@ -1444,7 +1453,14 @@ function createEngine(ctx) {
 		// 报「宿主并发已满（别的 agent 占着）」—— 把「上限不够用」说成「别人在占」，
 		// 排障方向完全错。这里先降级成单审查员，并在日志里说明。
 		if (teamCount > 1) {
-			const cap = Number(service('subagents')?.capacityOf?.(agent)?.limit ?? 0);
+			// 这段在 `try` 之前（inflight 与 phase 已经登记）：capacityOf 抛出来（agent 已销毁等）
+			// 就跳过 finally 里的 inflight.delete，闸门永远停在「进行中」，只能靠重载恢复。
+			let cap = 0;
+			try {
+				cap = Number(service('subagents')?.capacityOf?.(agent)?.limit ?? 0);
+			} catch {
+				cap = 0;
+			}
 			if (Number.isFinite(cap) && cap > 0 && teamCount > cap) {
 				pushLog(`并发上限 ${cap} 不足以一次派 ${teamCount} 名审查员，本轮按单审查员审查`);
 				teamCount = 1;
