@@ -121,6 +121,7 @@ const names = [
 	'extractPaths',
 	'normalizeFindings',
 	'countOpen',
+	'pathKey',
 ];
 const prelude = [
 	'SEVERITIES',
@@ -148,6 +149,7 @@ const {
 	extractPaths,
 	normalizeFindings,
 	countOpen,
+	pathKey,
 } = scope;
 
 const FENCE = String.fromCharCode(96, 96, 96);
@@ -248,4 +250,16 @@ test('normalizeFindings / countOpen：严重度过滤、默认 open、fixed 不�
 	// line 钳制 + 上限 120 条。
 	assert.equal(normalizeFindings([{ severity: 'P2', line: -5 }])[0].line, 0);
 	assert.equal(normalizeFindings(Array.from({ length: 200 }, () => ({ severity: 'P2' }))).length, 120);
+});
+
+test('pathKey 把同一文件的三种写法归一到同一个键', () => {
+	const gate = { cwd: 'D:\\DSH WORK' };
+	const absolute = pathKey(gate, 'D:\\DSH WORK\\dsh-review-gate\\index.js');
+	const slashed = pathKey(gate, 'D:/DSH WORK/dsh-review-gate/index.js');
+	const relative = pathKey(gate, './dsh-review-gate/index.js');
+	assert.equal(absolute, 'dsh-review-gate/index.js');
+	assert.equal(slashed, absolute);
+	assert.equal(relative, absolute);
+	// 别的盘符下的同名相对路径不能被并进同一个键，否则两个文件会被当成一个送审。
+	assert.notEqual(pathKey(gate, 'C:/other/x.js'), pathKey(gate, 'D:/DSH WORK/other/x.js'));
 });

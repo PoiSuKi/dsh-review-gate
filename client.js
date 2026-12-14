@@ -255,6 +255,7 @@ window.__ModuleLoader__.load({
 					const query = `id=${encodeURIComponent(record?.id ?? '')}&sessionId=${encodeURIComponent(rootSessionId ?? '')}`;
 					const response = await fetch(`/api/review-gate/report?${query}`, { credentials: 'same-origin', cache: 'no-store' });
 					const data = await response.json();
+					if (!response.ok || data?.ok === false) throw new Error(data?.error ?? `HTTP ${response.status}`);
 					const joined = Array.isArray(data?.reports) ? data.reports.join('\n\n────────\n\n') : '';
 					setText(joined || msg(t, 'reportEmpty', '（这一轮没有留下原文）'));
 					setState('done');
@@ -298,7 +299,7 @@ window.__ModuleLoader__.load({
 					'div',
 					{ style: row },
 					h(PhaseBadge, { phase: gate?.phase, t: tx }),
-					h('span', { style: { fontSize: 12, opacity: 0.7 } }, `${gate?.round ?? 0}/${gate?.maxRounds ?? 3} ${tx('roundOf')}`),
+					h('span', { style: { fontSize: 12, opacity: 0.7 } }, `${gate?.attemptedRound ?? gate?.round ?? 0}/${gate?.maxRounds ?? 3} ${tx('roundOf')}`),
 					h(Counts, { counts: gate?.counts }),
 					h('span', { style: { fontSize: 11, opacity: 0.5 } }, `${tx('updated')} ${fmtTime(gate?.updatedAt)}`),
 					gate?.inflight ? h('span', { style: { fontSize: 11, color: '#2f6feb' } }, tx('running')) : null,
@@ -777,6 +778,7 @@ window.__ModuleLoader__.load({
 							{
 								style: inputStyle,
 								value: values.triggerScope ?? 'any',
+								'aria-label': tx('labelTriggerScope'),
 								disabled: busy,
 								onChange: (event) => {
 									void save({ triggerScope: event.target.value }, msg(tx, 'savedTrigger', '触发范围已保存'));
@@ -795,6 +797,7 @@ window.__ModuleLoader__.load({
 							{
 								style: inputStyle,
 								value: values.reviewScope ?? 'code',
+								'aria-label': tx('labelReviewScope'),
 								disabled: busy,
 								onChange: (event) => {
 									void save({ reviewScope: event.target.value }, msg(tx, 'savedReviewScope', '审查范围已保存'));
@@ -830,6 +833,7 @@ window.__ModuleLoader__.load({
 							{
 								style: inputStyle,
 								value: values.provider ?? '',
+								'aria-label': tx('provider'),
 								disabled: busy,
 								onChange: (event) => {
 									const provider = event.target.value;
@@ -847,9 +851,10 @@ window.__ModuleLoader__.load({
 							{
 								style: inputStyle,
 								value: values.model ?? '',
+								'aria-label': tx('modelId'),
 								disabled: busy || !providerRow,
 								onChange: (event) => {
-									void save({ provider: values.provider ?? '', model: event.target.value, reasoningEffort: '' }, '模型已保存');
+									void save({ provider: values.provider ?? '', model: event.target.value, reasoningEffort: '' }, msg(tx, 'savedModel', '模型已保存'));
 								},
 							},
 							[h('option', { key: '', value: '' }, providerRow ? msg(tx, 'followSessionOpt', '（跟随本会话模型）') : msg(tx, 'pickProviderFirst', '（先选供应商）'))].concat(
@@ -866,6 +871,7 @@ window.__ModuleLoader__.load({
 							{
 								style: inputStyle,
 								value: values.reasoningEffort ?? '',
+								'aria-label': tx('effort'),
 								disabled: busy || efforts.length === 0,
 								onChange: (event) => {
 									void save({ reasoningEffort: event.target.value }, msg(tx, 'savedEffort', '推理等级已保存'));
@@ -904,7 +910,7 @@ window.__ModuleLoader__.load({
 										const current = new Set(String(values.blockOn ?? 'P0,P1').split(',').filter(Boolean));
 										if (event.target.checked) current.add(severity);
 										else current.delete(severity);
-										void save({ blockOn: [...current].join(',') }, '闸门规则已保存');
+										void save({ blockOn: [...current].join(',') }, msg(tx, 'savedRules', '闸门规则已保存'));
 									},
 								}),
 								severity,
@@ -920,13 +926,14 @@ window.__ModuleLoader__.load({
 							type: 'number',
 							min: 1,
 							max: 6,
+							'aria-label': tx('labelMaxRounds'),
 							style: { ...inputStyle, minWidth: 70 },
 							// 受控：服务端会把 10 钳成 6、空值钳成 3，非受控输入框会一直显示用户敲的原值。
 							value: String(roundsDraft),
 							disabled: busy,
 							onChange: (event) => setRoundsDraft(event.target.value),
 							onBlur: async () => {
-								const saved = await save({ maxRounds: Number(roundsDraft) || 3 }, '复审轮数已保存');
+								const saved = await save({ maxRounds: Number(roundsDraft) || 3 }, msg(tx, 'savedRounds', '复审轮数已保存'));
 								// 服务端钳制后的值回写输入框，避免「显示 10、实际 6」。
 								if (saved && saved.values) setRoundsDraft(String(saved.values.maxRounds ?? 3));
 							},
@@ -960,6 +967,7 @@ window.__ModuleLoader__.load({
 					),
 					h('textarea', {
 						value: draft ?? '',
+								'aria-label': tx('promptCard'),
 						spellCheck: false,
 						onChange: (event) => setDraft(event.target.value),
 						style: {
@@ -1171,6 +1179,8 @@ window.__ModuleLoader__.load({
 			restoredDefault: 'Default prompt restored',
 			savedPrompt: 'Prompt saved',
 			savedReviewScope: 'Review scope saved',
+			savedRules: 'Gate rules saved',
+			savedRounds: 'Max rounds saved',
 			savedEffort: 'Reasoning effort saved',
 			modelDefault: 'Model default',
 			blockOnExplain: 'Nothing is released while any selected severity still has an open finding',

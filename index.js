@@ -20,7 +20,7 @@
 
 import z from '@deepseek-ai/schemastery';
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_PROMPT, RECHECK_BLOCK, REPORT_CONTRACT } from './prompt-default.mjs';
@@ -825,7 +825,14 @@ function createEngine(ctx) {
 		if (out.startsWith('//?/')) out = out.slice(4);
 		const base = String(gate?.cwd ?? '').replaceAll('\\', '/').replace(/\/+$/u, '');
 		if (base && out.toLowerCase().startsWith(`${base.toLowerCase()}/`)) out = out.slice(base.length + 1);
-		return out.replace(/^[A-Za-z]:/u, '').replace(/^\/+/u, '').toLowerCase();
+		// 盘符只在和 cwd 同一个盘时才去掉：`C:/other/x.js` 与 `D:/cwd/other/x.js`
+		// 若都归一成 `other/x.js`，两个不同文件会被当成同一份送审。
+		const drive = out.match(/^([A-Za-z]):[/\\]/u);
+		if (drive) {
+			const cwdDrive = base.match(/^([A-Za-z]):/u)?.[1] ?? '';
+			if (drive[1].toLowerCase() === cwdDrive.toLowerCase()) out = out.slice(2);
+		}
+		return out.replace(/^\/+/u, '').toLowerCase();
 	};
 
 	/** 把文件加进待审集合；返回是否是新增（用于计数）。 */
@@ -1196,6 +1203,7 @@ function createEngine(ctx) {
 			}
 			// 连续失败计数：模型持续不吐 JSON / 持续超时时不能每轮空闲都重烧一次。
 			gate.failStreak = (gate.failStreak ?? 0) + 1;
+			gate.attemptedRound = record.round;
 			touch(gate);
 			pushLog(`第 ${record.round} 轮失败：${record.error ?? record.stopReason}（该批改动保留，下次空闲自动重试；连续失败 ${gate.failStreak} 次）`);
 			return;
@@ -1205,6 +1213,7 @@ function createEngine(ctx) {
 		gate.counts = record.counts;
 		gate.scope = record.files;
 		gate.round = record.round;
+		gate.attemptedRound = record.round;
 		snapshotScope(gate, record.files);
 		gate.blockedNotified = false;
 		const blocking = gate.blockOn.some((severity) => (record.counts[severity] ?? 0) > 0);
@@ -1414,7 +1423,10 @@ function createEngine(ctx) {
 			if (parsedCount === 0) {
 				verdict = hasText ? 'unparsed' : stopReason === 'completed' ? 'empty' : 'unknown';
 			} else if (findings.length > 0) {
-				verdict = counts.P0 + counts.P1 > 0 ? 'fail' : verdict === 'pass' ? 'pass' : 'fail';
+				// 阻断等级是可配置的：只勾 P0 的人不该因为一条 P1 被拦下，也不该看到
+				// 「审查员说 fail、闸门说已放行」这种自相矛盾的组合。
+				const blockingCount = (gate.blockOn ?? ['P0', 'P1']).reduce((sum, severity) => sum + (counts[severity] ?? 0), 0);
+				verdict = blockingCount > 0 ? 'fail' : verdict === 'pass' ? 'pass' : 'fail';
 			} else if (verdict === 'unknown') {
 				verdict = 'pass';
 			}
@@ -1521,6 +1533,9 @@ function createEngine(ctx) {
 				} catch {
 					// 已结束的激活对象可能不允许 dispose，忽略。
 				}
+				// 审查员 id 只用于「别把自己的结束当子 agent 写入」：收尾后必须摘掉，
+				// 否则长期运行的宿主里这个集合随子 agent 数量线性增长。
+				reviewerIds.delete(String(activation.childId));
 			}
 			inflight.delete(gate.rootSessionId);
 			touch(gate);
@@ -1607,11 +1622,12 @@ function createEngine(ctx) {
 		parents.set(String(info.id), String(info.parentSessionId));
 		// 自己派的审查员结束：由 dispatch 里的 await 收尾，这里绝不能触发下一轮。
 		if (reviewerIds.has(String(info.id))) return;
-		const root = rootOf(String(info.parentSessionId));
+		const root = rootSessionOf(String(info.parentSessionId));
 		const gate = gateOf(root);
 		// 重载期间失去父级的子会话会自建闸门：这里把它名下的改动搬回根闸门，别让它们留在
 		// 一个再也不会有人 idle 的会话上。
 		const childId = String(info.id);
+		if (!reviewerIds.has(childId)) parents.delete(childId);
 		const childGate = gates.get(childId);
 		if (childGate && childId !== root) {
 			for (const file of childGate.dirty) addDirty(gate, file);
@@ -1718,8 +1734,10 @@ function createEngine(ctx) {
 	// ------------------------------------------------------------------ 路由
 
 	const stateFor = (sessionId) => {
-		const all = [...gates.values()].sort((a, b) => b.updatedAt - a.updatedAt);
-		const scoped = sessionId ? all.filter((gate) => gate.rootSessionId === sessionId || gate.rootSessionId === rootOf(sessionId)) : all;
+		const rank = (gate) => (gate.dirty.size + gate.findings.length > 0 ? 1 : 0);
+		// 每次空闲都会刷新 updatedAt，纯时间倒序会让「刚 idle 的空闸门」把有待审文件的闸门挤出前 20。
+		const all = [...gates.values()].sort((a, b) => rank(b) - rank(a) || b.updatedAt - a.updatedAt);
+		const scoped = sessionId ? all.filter((gate) => gate.rootSessionId === sessionId || gate.rootSessionId === rootSessionOf(sessionId)) : all;
 		const prefs = readPrefs(ctx);
 		return {
 			ok: true,
@@ -1882,7 +1900,7 @@ function createEngine(ctx) {
 		const body = await readJson(request);
 		const sessionId = String(body?.sessionId ?? '');
 		if (!sessionId) return Response.json({ ok: false, error: '缺少 sessionId。' }, { status: 400 });
-		const gate = gateOf(rootOf(sessionId));
+		const gate = gateOf(rootSessionOf(sessionId));
 		if (inflight.has(gate.rootSessionId)) {
 			return Response.json({ ok: false, error: '本轮审查还在进行，等它结束。' }, { status: 409 });
 		}
@@ -1917,7 +1935,7 @@ function createEngine(ctx) {
 		const reviewId = String(url.searchParams.get('id') ?? '');
 		if (!reviewId) return Response.json({ ok: false, error: '缺少 id。' }, { status: 400 });
 		const all = sessionId
-			? [...gates.values()].filter((gate) => gate.rootSessionId === rootOf(sessionId))
+			? [...gates.values()].filter((gate) => gate.rootSessionId === rootSessionOf(sessionId))
 			: [...gates.values()];
 		for (const gate of all) {
 			const record = gate.records.find((row) => row.id === reviewId);
@@ -1929,7 +1947,7 @@ function createEngine(ctx) {
 	const handleAbort = async (request) => {
 		const body = await readJson(request);
 		const sessionId = String(body?.sessionId ?? '');
-		const rootSessionId = rootOf(sessionId);
+		const rootSessionId = rootSessionOf(sessionId);
 		const entry = inflight.get(rootSessionId);
 		if (!entry) return Response.json({ ok: false, error: '这个会话没有进行中的审查。' }, { status: 404 });
 		// 中止 ≠ 失败重试：标记成「暂停到手动触发」，否则主 agent 下一次 idle

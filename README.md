@@ -212,7 +212,23 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.17（当前交付版）
+### 0.1.18（当前交付版）
+
+第 10 轮复审（P0 0 / P1 0 / P2 10）之后的修复：
+
+- **P2：路由层用内存版 `rootOf`，与事件层不一致**：插件重载后 `parents` 清空，从头栏入口打开子 agent 会话会得到一个空闸门，点「立即审查」还会把子会话当父级再派一轮。`stateFor` / `handleRun` / `handleAbort` / `handleReport` 与 `onSubagentEnd` 统一改调 `rootSessionOf()`（带 `subagents.rootOf` 兜底并回填）。
+- **P2：`verdict` 契约写死 P0/P1，与可配置的 `blockOn` 冲突**：只勾 P0 时，审查员给 `fail`、闸门却放行，两边说法相反。判定改为按 `gate.blockOn` 计阻断数。
+- **P2：失败轮不推进轮次**：界面显示 `0/3`、历史区却出现多条第 1 轮。新增 `attemptedRound`，失败分支也写，界面改读该字段。
+- **P2：`parents` / `reviewerIds` 只增不减**：子会话结束与 activation dispose 时分别清理，长期运行不再线性增长。
+- **P2：空闸门挤占进度列表**：`stateFor` 排序改为「有待审文件或未修问题的闸门优先，再按更新时间」。
+- **P2：`pathKey` 跨盘符撞键（新加的测试当场抓到）**：`C:/other/x.js` 与 `D:/cwd/other/x.js` 原本归一成同一个键，两个文件会被当成一份送审。现在只有与 `cwd` 同盘时才剥盘符。
+- **P2：`ReportPeek` 吞掉真实错误**：404 时只读 `data.reports`，界面显示「（这一轮没有留下原文）」。补 `response.ok` / `data.ok` 校验并抛出服务端文案。
+- **P2：表单控件没有可访问名**：五个下拉框、轮次输入与提示词文本框补 `aria-label`。
+- **P2：剩余 3 处写死中文**（模型已保存 / 闸门规则已保存 / 复审轮数已保存）接入 `msg(tx, …)`，英文词典同步。
+- **P2：无用导入**：删掉 `dirname`。重复的旧版 JSDoc 注释块仍未合并（纯注释，暂不动）。
+- 测试：`pathKey` 加入切片名单并补跨盘符断言，`npm test` 9/9。
+
+### 0.1.17
 
 第 9 轮复审（只读审查，P0 0 / P1 0 / P2 12）之后的修复：
 
