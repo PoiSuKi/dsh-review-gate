@@ -212,7 +212,25 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.36（当前交付版）
+### 0.1.37（当前交付版）
+
+两轮复审（`rg-1-eplpq-2` 通过 3 条 P2、`rg-1-eplpq-3` 判 fail：1 条 P1 + 9 条 P2）的修复，集中在进度入口的交互与文案一致性。
+
+- **触发范围与说明文案对齐（P1）**：把「触发条件」选成「只审子 agent 写的代码」时，卡片底下仍写着「谁写的代码都算」，与 `triggerScope` 的实际过滤相反。现在说明段与提示段都按 `triggerScope` 选词条（新增 `toggleEnabledHintSubagent` / `triggerExplainSubagent`，中英各一份）。
+- **浮层焦点陷阱补齐**：鼠标点过浮层里的纯文本后浏览器把焦点交还 `body`，Tab 会穿过遮罩跑到页面上。现在 `onKey` 先判断焦点是否仍在对话框内，不在就把它拉回首个（或 Shift+Tab 时末个）可聚焦元素。
+- **设置页的闸门数量提示**：`/api/review-gate/state` 只投影最近 20 个闸门，设置页之前没有任何提示，被挤掉的会话看起来像「没被审过」。新增 `gateTotalSummary`（`共 {total} 个会话有审查记录，这里显示最近 {shown} 个`）。
+- **历史轮次的判定标签**：`nonBlockingOnly`（审查员判 fail 但问题全在不阻断等级，按放行处理）与 `carried`（补录未核对）之前只写进状态对象、界面上从不出现，现在在历史行里以两个标签展示。
+- **「清空」按钮改名**：`clearHistory` 实际只清当前问题清单，不碰历史轮次，文案改为「清空当前问题清单」/`clear current findings`。
+- **推理等级只剩一条来源**：设置页原来自带 `isZh` + `EFFORT_ZH_TEXT` 查表，与浮层用的 `effort.*` 词条各走一套，英文界面下同一页出现 `High` 与 `high`。现在统一走 `effortLabel()`。
+- **截断不再静默**：`detail`（≥600 字符）与 `suggestion`（≥300 字符）是服务端投影时的上限，超出时追加「…（已截断，完整内容见「查看原文」）」，避免把半句话当成完整结论。
+- **对比度**：`#c76a00`/`#b9770e`/`#b7791f` 统一为 `#9a5b00`，多处 `opacity` 0.5–0.78 提到 0.85；仍未改用主题 token，深浅色主题切换下颜色不会跟着变（已知边界）。
+- **轮询去重（P2）**：`usePoll` 的并发哨兵原本放在跨 effect 共享的 `useRef` 里，浮层开关导致 `ms` 变化时新旧两条轮询链会同时跑；改为 effect 内闭包变量，并在 `cleanup` 之外不再被重置。
+- **设置页重渲染（P2）**：卡片每 2 秒重渲染整份历史，`details` 的展开状态被重建。现在历史轮次只在展开时渲染（`onToggle` 记录），轮询结果与上一份等价时直接复用对象，不触发重渲染。
+- **文件头注释纠正**：入口槽位写成 `conversation.input.right`（0.1.2 时代的旧位置），实际注册在 `conversation.session.header.utilities`。
+
+测试：`node --test test/parse.test.mjs test/i18n.test.mjs` → 31/31；`node --check index.js` / `client.js` 通过。
+
+未做（已知边界）：`test/i18n.test.mjs` 的键引用扫描识别不了 `phase.${x}` 这类运行时拼接的键族，也识别不了注释里的示例；主题 token 化未做。
 
 ### 0.1.36
 

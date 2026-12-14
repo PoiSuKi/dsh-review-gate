@@ -4,7 +4,7 @@
  * 两处 UI：
  * 1. `settings.section`：交付前审查的全部设置（模型 / 推理等级 / 团队协作 / 提示词 / 闸门规则），
  *    外加一个实时刷新的审查进度区（所有会话的闸门状态、每轮计数与逐条问题）。
- * 2. `conversation.input.right`：composer 右侧的紧凑入口，显示当前会话的闸门状态，
+ * 2. `conversation.session.header.utilities`：会话头部页签行右侧的紧凑入口，显示当前会话的闸门状态，
  *    点开是浮层（portal 到 body），能在会话里直接看进度、手动触发一次审查或中止。
  *
  * 数据全部走 Host 半边的 `/api/review-gate/*` 路由（与设置页读写同一个命名空间），
@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
 				if (typeof dom?.createPortal === 'function') return dom.createPortal.bind(dom);
 				if (typeof dom?.default?.createPortal === 'function') return dom.default.createPortal.bind(dom.default);
 			} catch {
-				// 忽略：没有 portal 也能用，只是浮层会被 composer 裁剪。
+				// 忽略：没有 portal 也能用，只是浮层会被会话头部容器裁剪。
 			}
 			return null;
 		})();
@@ -46,13 +46,13 @@ window.__ModuleLoader__.load({
 		const PHASE = {
 			idle: { label: '待命', color: '#8a8f98' },
 			reviewing: { label: '审查中', color: '#2f6feb' },
-			'awaiting-fix': { label: '待修改', color: '#c76a00' },
+			'awaiting-fix': { label: '待修改', color: '#9a5b00' },
 			passed: { label: '已放行', color: '#1f8b4c' },
 			blocked: { label: '已阻塞', color: '#c0392b' },
 			failed: { label: '失败', color: '#c0392b' },
 		};
 
-		const SEVERITY_COLOR = { P0: '#c0392b', P1: '#c76a00', P2: '#5b6b7b' };
+		const SEVERITY_COLOR = { P0: '#c0392b', P1: '#9a5b00', P2: '#5b6b7b' };
 
 		/**
 		 * 阶段文案走 i18n：字典里没有该 key 时退回内置中文标签。
@@ -175,29 +175,47 @@ window.__ModuleLoader__.load({
 		 * 分钟级，但恢复可见的瞬间会把攒下的 tick 全放出来；用户切走去看别的窗口时
 		 * 也没必要每 1.5 秒问一次宿主（第 22 轮 P2-4）。
 		 */
+		/** 两次轮询结果是否等价（忽略每次都变的 serverTime）。 */
+		function sameGates(prev, next) {
+			if (!prev || !next) return prev === next;
+			try {
+				return JSON.stringify(prev.gates ?? null) === JSON.stringify(next.gates ?? null)
+					&& JSON.stringify(prev.prefs ?? null) === JSON.stringify(next.prefs ?? null);
+			} catch {
+				return false;
+			}
+		}
+
 		function usePoll(load, ms) {
 			const [state, setState] = React.useState({ data: null, error: '' });
 			const run = React.useRef(load);
-			// 宿主忙着跑模型时 /state 可能超过轮询间隔才返回；setInterval 会把未完成的
-			// 请求越堆越多（头部 1.5s + 设置页 2s 同时轮询时尤其明显）。上一次没回来就跳过。
-			const busy = React.useRef(false);
 			run.current = load;
 			React.useEffect(() => {
 				let alive = true;
 				let timer;
+				// 宿主忙着跑模型时 /state 可能超过轮询间隔才返回；setInterval 会把未完成的
+				// 请求越堆越多（头部 1.5s + 设置页 2s 同时轮询时尤其明显）。上一次没回来就跳过。
+				// 在飞标志必须是**本 effect 实例的闭包变量**，不能是跨实例共享的 ref：
+				// 浮层开关让 ms 变化时旧请求还在飞，cleanup 把共享 ref 清零后新实例的 tick
+				// 会拿到脏状态，旧实例的 finally 又会清掉新实例的标志，切页签就能再起一条
+				// 并行链（第 26 轮 P2-1）。
+				let busy = false;
 				const tick = async () => {
-					if (busy.current) return;
+					if (busy) return;
 					// 后台页签不轮询：看不见的进度条不该占宿主的请求与序列化预算。
 					const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
 					if (hidden) return;
-					busy.current = true;
+					busy = true;
 					try {
 						const data = await run.current();
-						if (alive) setState({ data, error: '' });
+						// 数据没变就别 setState：服务端每次都会带新的 serverTime，直接 `{ data }`
+						// 会让整棵树（含所有折叠的历史轮次）每 2 秒重协调一次，用户在提示词框里
+						// 打字能感觉到周期性卡顿（第 26 轮 P2-2）。比字符串化的成本远低于协调。
+						if (alive) setState((prev) => (prev.error === '' && sameGates(prev.data, data) ? prev : { data, error: '' }));
 					} catch (error) {
 						if (alive) setState((prev) => ({ data: prev.data, error: error?.message ?? String(error) }));
 					} finally {
-						busy.current = false;
+						busy = false;
 					}
 				};
 				const loop = () => {
@@ -212,14 +230,13 @@ window.__ModuleLoader__.load({
 					if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
 					// 上一轮请求还没回来时不要另起一条链：那条链的 finally 本来就会重新排程，
 					// 这里再调 loop() 会多出一条并行的轮询链，切几次页签频率就翻几倍（第 23 轮 P2-1）。
-					if (busy.current) return;
+					if (busy) return;
 					clearTimeout(timer);
 					loop();
 				};
 				if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
 				return () => {
 					alive = false;
-					busy.current = false;
 					clearTimeout(timer);
 					if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
 				};
@@ -292,15 +309,15 @@ window.__ModuleLoader__.load({
 						{ key: `${item.id}-${index}` },
 						h('span', { style: { color: SEVERITY_COLOR[item.severity], fontWeight: 600 } }, `${item.id ?? item.severity} `),
 						h('span', {}, `${item.title || item.detail || msg(t, 'noTitle', '(无标题)')}`),
-						item.file ? h('span', { style: { opacity: 0.66 } }, ` · ${item.file}${item.line ? `:${item.line}` : ''}`) : null,
-						item.status === 'fixed' ? h('span', { style: { opacity: 0.66 } }, ` · ${msg(t, 'fixedMark', '已修复')}`) : null,
+						item.file ? h('span', { style: { opacity: 0.85 } }, ` · ${item.file}${item.line ? `:${item.line}` : ''}`) : null,
+						item.status === 'fixed' ? h('span', { style: { opacity: 0.85 } }, ` · ${msg(t, 'fixedMark', '已修复')}`) : null,
 						// detail 是「为什么会错、什么输入下会错」，比 title 更有用；以前从来没渲染过。
 						// 审查员按分段写「现象与触发路径」，不保留换行会被压成一整段（第 23 轮 P2-7）。
 						item.detail && item.detail !== item.title
-							? h('div', { style: { opacity: 0.78, marginTop: 1, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, item.detail)
+							? h('div', { style: { opacity: 0.85, marginTop: 1, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, `${item.detail}${item.detail.length >= 600 ? ` ${msg(t, 'truncated', '…（已截断，完整内容见「查看原文」）')}` : ''}`)
 							: null,
 						item.suggestion
-							? h('div', { style: { opacity: 0.7, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, `${msg(t, 'suggestion', '建议')}：${item.suggestion}`)
+							? h('div', { style: { opacity: 0.85, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, `${msg(t, 'suggestion', '建议')}：${item.suggestion}${item.suggestion.length >= 300 ? ` ${msg(t, 'truncated', '…（已截断，完整内容见「查看原文」）')}` : ''}`)
 							: null,
 					),
 				),
@@ -377,6 +394,9 @@ window.__ModuleLoader__.load({
 		function GateCard({ gate, onRun, onAbort, running, t }) {
 			const tx = t ?? ((key) => key);
 			const records = Array.isArray(gate?.records) ? gate.records : [];
+			// 历史轮次默认不渲染：折叠区里的每一轮 findings 都会被构建成 React 元素，
+			// 而设置页每 2 秒整树重渲染一次，展开着不管等于让用户白等（第 26 轮 P2-2）。
+			const [historyOpen, setHistoryOpen] = React.useState(false);
 			return h(
 				'div',
 				{ style: card },
@@ -386,7 +406,7 @@ window.__ModuleLoader__.load({
 					h(PhaseBadge, { phase: gate?.phase, t: tx }),
 					h('span', { style: { fontSize: 12, opacity: 0.7 } }, `${gate?.attemptedRound ?? gate?.round ?? 0}/${gate?.maxRounds ?? 3} ${tx('roundOf')}`),
 					h(Counts, { counts: gate?.counts }),
-					h('span', { style: { fontSize: 11, opacity: 0.5 } }, `${tx('updated')} ${fmtTime(gate?.updatedAt)}`),
+					h('span', { style: { fontSize: 11, opacity: 0.85 } }, `${tx('updated')} ${fmtTime(gate?.updatedAt)}`),
 					gate?.inflight ? h('span', { style: { fontSize: 11, color: '#2f6feb' } }, tx('running')) : null,
 					h('span', { style: { flex: 1 } }),
 					h(
@@ -425,7 +445,7 @@ window.__ModuleLoader__.load({
 				),
 				gate?.lastError ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `${tx('lastError')}：${gate.lastError}`) : null,
 				gate?.holdUntilManual
-					? h('div', { style: { fontSize: 12, color: '#b7791f' } }, tx('held'))
+					? h('div', { style: { fontSize: 12, color: '#9a5b00' } }, tx('held'))
 					: null,
 				Array.isArray(gate?.scope) && gate.scope.length > 0
 					? h(
@@ -458,9 +478,12 @@ window.__ModuleLoader__.load({
 				records.length > 0
 					? h(
 						'details',
-						{},
+						// 历史轮次默认折叠：里面的每一轮 findings（每轮最多 60 条）都会被构建成
+						// React 元素，而设置页每 2 秒就整树重渲染一次，最坏情况一次要协调上万个
+						// 节点，用户在提示词框里打字会明显卡顿（第 26 轮 P2-2）。展开才渲染。
+						{ onToggle: (event) => setHistoryOpen(Boolean(event.currentTarget?.open)) },
 						h('summary', { style: { ...muted, cursor: 'pointer' } }, `${tx('history')}（${records.length}）`),
-						records
+						historyOpen ? records
 							.slice()
 							.reverse()
 							.map((record, index) =>
@@ -475,7 +498,7 @@ window.__ModuleLoader__.load({
 										h(Counts, { counts: record.counts }),
 										h(
 											'span',
-											{ style: { fontSize: 11, opacity: 0.6 } },
+											{ style: { fontSize: 11, opacity: 0.85 } },
 											`${record.error ? `${tx('failedTag')}（${stopLabel(tx, record.stopReason)}）` : verdictLabel(tx, record.verdict)} · ${Math.round((record.durationMs ?? 0) / 1000)}s`,
 										),
 									),
@@ -483,8 +506,8 @@ window.__ModuleLoader__.load({
 									h(Findings, { findings: record.findings, t: tx }),
 									h(ReportPeek, { record, rootSessionId: gate?.rootSessionId, t: tx }),
 								),
-
-							),
+							)
+							: null,
 					)
 					: null,
 			);
@@ -514,6 +537,14 @@ window.__ModuleLoader__.load({
 					if (event.key !== 'Tab') return;
 					const root = boxRef.current;
 					if (!root) return;
+					// 焦点可能已经落到对话框外（鼠标点了对话框里的纯文本，浏览器会把焦点交还 body）：
+					// 这时下面的 first/last 判断永远不成立，Tab 会一路跑到遮罩后面的页面上（第 26 轮 P2-1）。
+					if (!root.contains(document.activeElement)) {
+						event.preventDefault();
+						const fallback = [...root.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')].filter((node) => !node.disabled);
+						if (fallback.length > 0) (event.shiftKey ? fallback[fallback.length - 1] : fallback[0]).focus?.();
+						return;
+					}
 					const items = [...root.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')]
 						.filter((node) => !node.disabled);
 					if (items.length === 0) return;
@@ -592,7 +623,7 @@ window.__ModuleLoader__.load({
 					error && !data ? h('div', { role: 'alert', style: { fontSize: 12, color: '#c0392b' } }, `${tx('readFailed')}${error}`) : null,
 					// 轮询失败但有旧数据：以前继续当新数据渲染，用户看到的是几分钟前的「进行中」。
 					error && data
-						? h('div', { role: 'status', 'aria-live': 'polite', style: { fontSize: 12, color: '#b9770e', marginBottom: 8 } }, `${msg(tx, 'staleData', '刷新失败，下面是上一次成功读取的结果')}：${error}`)
+						? h('div', { role: 'status', 'aria-live': 'polite', style: { fontSize: 12, color: '#9a5b00', marginBottom: 8 } }, `${msg(tx, 'staleData', '刷新失败，下面是上一次成功读取的结果')}：${error}`)
 						: null,
 					// stateFor 只投影最近 20 个闸门，超出的不会出现在这里 —— 不说的话
 					// 用户会以为别的会话没被审（第 22 轮 P2-4）。
@@ -847,16 +878,10 @@ window.__ModuleLoader__.load({
 
 			// 推理等级的 id 是英文（low / medium / high / xhigh …），宿主给的 name 往往也是英文。
 			// 中文界面下补一份中文名，避免设置页里冒出 `high` 这种词和中文标签混排。
-			const isZh = t('nav') === zh.nav;
-			const effortText = (item) => {
-				const zhName = EFFORT_ZH_TEXT[String(item?.id ?? '').toLowerCase()];
-				const name = item?.name ?? item?.id ?? '';
-				return isZh && zhName ? zhName : name;
-			};
-			const effortName = (id) => {
-				const raw = String(id ?? '');
-				return (isZh ? (EFFORT_ZH_TEXT[raw.toLowerCase()] ?? raw) : raw);
-			};
+			// 推理等级的名字只留一条来源：effort.* 词条（缺失时 effortLabel 自己退回 EFFORT_ZH_TEXT 与原始 id）。
+			// 设置页原先按 t('nav') === zh.nav 猜语言再查表，英文界面下同一页上卡片显示 High、下拉显示 high（第 26 轮 P2-6）。
+			const effortText = (item) => effortLabel(tx, item?.id);
+			const effortName = (id) => effortLabel(tx, id);
 
 			if (!settings && !error && loading) {
 				return h('div', { style: { ...card, fontSize: 13 } }, msg(tx, 'loadingSettings', '正在读取审查设置…'));
@@ -898,7 +923,9 @@ window.__ModuleLoader__.load({
 						{ style: { ...row, cursor: 'pointer' } },
 						h('input', { type: 'checkbox', checked: values.enabled !== false, onChange: toggle('enabled'), disabled: busy }),
 						h('span', {}, msg(tx, 'toggleEnabled', '启用交付前独立审查')),
-						h('span', { style: muted }, msg(tx, 'toggleEnabledHint', '（主 agent 这一轮结束、且本轮有未审改动时自动开始；谁写的代码都算）')),
+						// 文案必须跟着「触发范围」变：选「只审子 agent」时服务端会按 fromSubagent 过滤，
+						// 主 agent 自己写的改动不会自动触发，卡片下面再写「谁写的都算」就是反向承诺（第 26 轮 P1-1）。
+						h('span', { style: muted }, msg(tx, values.triggerScope === 'subagent' ? 'toggleEnabledHintSubagent' : 'toggleEnabledHint', '（主 agent 这一轮结束、且本轮有未审改动时自动开始；谁写的代码都算）')),
 					),
 					h(
 						'label',
@@ -973,7 +1000,7 @@ window.__ModuleLoader__.load({
 						{ style: muted },
 						msg(
 							tx,
-							'triggerExplain',
+							values.triggerScope === 'subagent' ? 'triggerExplainSubagent' : 'triggerExplain',
 							'判定只看两条：① 主 agent 这一轮已经结束（会话转空闲）；② 本轮有还没审过的改动。与代码是主 agent 自己写的、还是它派出子 agent 写的无关；改完后的复审同样只看“有没有改动”。',
 						),
 					),
@@ -1171,11 +1198,16 @@ window.__ModuleLoader__.load({
 					// 与浮层同一套三态：没数据不说「没有记录」，有旧数据要说旧（第 23 轮 P2-2）。
 					!progress.data && !progress.error ? h('div', { style: muted }, msg(tx, 'loading', '加载中…')) : null,
 					progress.error && progress.data
-						? h('div', { role: 'status', 'aria-live': 'polite', style: { fontSize: 12, color: '#b9770e' } }, `${msg(tx, 'staleData', '刷新失败，下面是上一次成功读取的结果')}：${progress.error}`)
+						? h('div', { role: 'status', 'aria-live': 'polite', style: { fontSize: 12, color: '#9a5b00' } }, `${msg(tx, 'staleData', '刷新失败，下面是上一次成功读取的结果')}：${progress.error}`)
 						: null,
 					progress.data && (progress.data.gates ?? []).length === 0
 						? h('div', { style: muted }, tx('emptyGates'))
 						: [],
+					// 设置页才是会超过 20 个闸门的地方（浮层按会话过滤几乎不会触发）：
+					// 旧实现只在浮层提示，设置页里被挤出前 20 的会话直接消失，用户以为它没被审（第 26 轮 P2-2）。
+					typeof progress.data?.gateTotal === 'number' && progress.data.gateTotal > (progress.data.gates ?? []).length
+						? h('div', { style: muted }, msg(tx, 'gateTotalSummary', '共 {total} 个会话有审查记录，这里显示最近 {shown} 个').replace('{total}', String(progress.data.gateTotal)).replace('{shown}', String((progress.data.gates ?? []).length)))
+						: null,
 					(progress.data?.gates ?? []).map((gate) =>
 						h(GateCard, {
 							key: gate.rootSessionId,
@@ -1198,7 +1230,7 @@ window.__ModuleLoader__.load({
 							h(
 								'div',
 								{ style: { ...muted, fontFamily: 'ui-monospace, monospace', marginTop: 6 } },
-								(progress.data?.log ?? []).slice().reverse().map((entry) => h('div', { key: `${entry.at}-${entry.text}` }, `${fmtTime(entry.at)}  ${entry.text}`)),
+								(progress.data?.log ?? []).slice().reverse().map((entry, index) => h('div', { key: `${index}-${entry.at}` }, `${fmtTime(entry.at)}  ${entry.text}`)),
 							),
 						)
 						: null,
@@ -1212,7 +1244,7 @@ window.__ModuleLoader__.load({
 			close: '关闭',
 			run: '立即审查',
 			reset: '重开闸门',
-			clearHistory: '清空历史问题',
+			clearHistory: '清空当前问题清单',
 			resetConfirm: '重开将清空当前问题清单，历史轮次保留。继续？',
 			cardSwitch: '开关',
 			cardTrigger: '触发条件',
@@ -1299,6 +1331,12 @@ window.__ModuleLoader__.load({
 				'审查是只读的，不会与主 agent 自己的审查抢资源或覆盖结论。',
 			'toggleEnabled': '启用交付前独立审查',
 			'toggleEnabledHint': '（主 agent 这一轮结束、且本轮有未审改动时自动开始；谁写的代码都算）',
+			toggleEnabledHintSubagent: '（本轮结束且有子 agent 写的未审改动时自动开始；主 agent 自己写的改动要点「立即审查」）',
+			triggerExplainSubagent: '判定看两条：① 主 agent 这一轮已经结束（会话转空闲）；② 本轮有来自子 agent 的未审改动。主 agent 自己写的改动不会自动触发，需要手动点「立即审查」；改完后的复审同样只看有没有改动。',
+			truncated: '…（已截断，完整内容见「查看原文」）',
+			gateTotalSummary: '共 {total} 个会话有审查记录，这里显示最近 {shown} 个',
+			nonBlockingOnlyTag: '审查员判 fail，但问题全在不阻断等级，按放行处理',
+			carriedTag: '补录未核对',
 			'toggleTeam': '智能体团队协作',
 			'toggleTeamHint': '（并行派 3 名审查员：逻辑/功能/BUG、安全/性能、UI/可维护性，再由插件合并去重判定）',
 			'toggleRecheck': '修改后自动复审',
@@ -1352,7 +1390,7 @@ window.__ModuleLoader__.load({
 			close: 'Close',
 			run: 'Review now',
 			reset: 'Reset gate',
-			clearHistory: 'clear history',
+			clearHistory: 'clear current findings',
 			resetConfirm: 'Resetting clears the current findings; past rounds stay. Continue?',
 			cardSwitch: 'Enable',
 			cardTrigger: 'Trigger',
@@ -1406,6 +1444,12 @@ window.__ModuleLoader__.load({
 			abortFailed: 'Could not abort',
 			toggleEnabled: 'Enable pre-delivery review',
 			toggleEnabledHint: '(starts when this turn ends with unreviewed changes — whoever wrote them)',
+			toggleEnabledHintSubagent: '(starts when this turn ends with unreviewed changes from subagents; your own edits need “Review now”)',
+			triggerExplainSubagent: 'Two conditions: ① the main agent has finished its turn (session idle); ② this turn has unreviewed changes written by subagents. Changes the main agent wrote itself do not trigger a review — press “Review now”. Re-reviews only look at whether anything changed.',
+			truncated: '… (truncated — see “full report” below)',
+			gateTotalSummary: '{total} sessions have review records; the latest {shown} are listed here',
+			nonBlockingOnlyTag: 'reviewer said fail, but every issue is below the blocking level — released',
+			carriedTag: 'carried over, unverified',
 			toggleTeam: 'Agent team collaboration',
 			toggleTeamHint: '(three reviewers in parallel: logic/features/bugs, security/performance, UI/maintainability; merged and de-duplicated)',
 			toggleRecheck: 'Re-review after fixes',
