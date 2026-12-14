@@ -103,3 +103,19 @@ test('代码里引用的键都在词典里', () => {
 	assert.deepEqual(unknown, [], `这些键没有进词典（界面会显示裸 key）：${unknown.join(', ')}`);
 	assert.ok(used.size > 50, `只认到 ${used.size} 个键，正则可能失效了`);
 });
+
+test('msg() 的兜底文案与词典词条一致（防止只改一边）', () => {
+	// `msg(tx, 'key', '兜底')` 的兜底是「词典缺键时的最后一道防线」，它和 zh[key]
+	// 必须是同一句话。旧用例只保证键存在，于是改词典或改兜底只改一边时测试仍全绿，
+	// 界面上就出现两套措辞（第 25 轮 P2-4）。
+	const drift = [];
+	// 只比对「第三个参数就是整段文案」的调用：多行 `'a' + 'b'` 拼出来的兜底在这里切不全，
+	// 强行比对只会变成误报（`reviewScopeExplain` 就是这种写法）。
+	for (const match of SOURCE.matchAll(/msg\(\s*(?:tx|t)\s*,\s*'([A-Za-z0-9_.]+)'\s*,\s*'((?:[^'\\]|\\.)*)'\s*\)/gu)) {
+		const key = match[1];
+		const fallback = match[2].replace(/\\(['\\])/gu, '$1');
+		if (!(key in zh)) continue;
+		if (String(zh[key]) !== fallback) drift.push(`${key}: 词典=${JSON.stringify(zh[key])} 兜底=${JSON.stringify(fallback)}`);
+	}
+	assert.deepEqual(drift, [], `兜底文案与词典漂移：\n${drift.join('\n')}`);
+});

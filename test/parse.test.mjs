@@ -133,6 +133,7 @@ const names = [
 	'classifyAbort',
 	'fileKey',
 	'recheckFindings',
+	'slimFinding',
 ];
 const prelude = [
 	'SEVERITIES',
@@ -181,6 +182,7 @@ const {
 	fileKey,
 	repairBareValues,
 	recheckFindings,
+	slimFinding,
 } = scope;
 
 const FENCE = String.fromCharCode(96, 96, 96);
@@ -545,4 +547,18 @@ test('设置项解析：非法值回落到默认值，合法值原样返回', ()
 	for (const bogus of ['bogus', '', null, undefined, 42]) {
 		assert.equal(parseReviewScope(bogus), 'code', `parseReviewScope(${JSON.stringify(bogus)}) 应该回落到 code`);
 	}
+});
+
+test('slimFinding：落盘只留 300 字并省略，previous 不落盘', () => {
+	const long = 'x'.repeat(310);
+	const out = slimFinding({ id: 'P1-1', severity: 'P1', detail: long, suggestion: long, previous: 'P0-9', extra: 1 });
+	assert.equal(out.detail.length, 301);
+	assert.ok(out.detail.endsWith('…'));
+	assert.equal(out.suggestion.length, 301);
+	assert.equal(out.previous, undefined);
+	assert.equal(out.extra, undefined);
+	const short = slimFinding({ id: 'P2-1', detail: '短', suggestion: '也不长' });
+	assert.equal(short.detail, '短');
+	assert.equal(short.suggestion, '也不长');
+	assert.equal(slimFinding(undefined).detail, undefined);
 });

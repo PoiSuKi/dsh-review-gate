@@ -318,7 +318,9 @@ window.__ModuleLoader__.load({
 			const chars = Array.isArray(record?.reportChars) ? record.reportChars : [];
 			if (chars.length === 0) return null;
 			const load = async () => {
-				if (state !== 'idle') return;
+				// 只有「还没取」和「上次失败」两种状态允许发请求；成功过就不再重复拉全文。
+				// 旧实现失败后置成 'done'，本挂载周期内再也点不开（第 25 轮 P2-14）。
+				if (state !== 'idle' && state !== 'error') return;
 				setState('loading');
 				try {
 					const query = `id=${encodeURIComponent(record?.id ?? '')}&sessionId=${encodeURIComponent(rootSessionId ?? '')}`;
@@ -330,7 +332,7 @@ window.__ModuleLoader__.load({
 					setState('done');
 				} catch (error) {
 					setText(`${msg(t, 'reportFailed', '取原文失败')}：${error?.message ?? error}`);
-					setState('done');
+					setState('error');
 				}
 			};
 			return h(
@@ -355,6 +357,20 @@ window.__ModuleLoader__.load({
 					},
 					state === 'loading' ? msg(t, 'loading', '加载中…') : text,
 				),
+				state === 'error'
+					? h(
+						'button',
+						{
+							type: 'button',
+							style: { marginTop: 6, fontSize: 12, padding: '2px 8px', cursor: 'pointer' },
+							onClick: () => {
+								setState('idle');
+								void load();
+							},
+						},
+						msg(t, 'retry', '重试'),
+					)
+					: null,
 			);
 		}
 
@@ -821,26 +837,26 @@ window.__ModuleLoader__.load({
 					setBusy(false);
 				}
 			};
-				const abortFromSettings = async (sessionId) => {
-					try {
-						await postJson('/api/review-gate/abort', { sessionId });
-					} catch (error2) {
-						setError(error2?.message ?? String(error2));
-					}
-				};
+			const abortFromSettings = async (sessionId) => {
+				try {
+					await postJson('/api/review-gate/abort', { sessionId });
+				} catch (error2) {
+					setError(error2?.message ?? String(error2));
+				}
+			};
 
-				// 推理等级的 id 是英文（low / medium / high / xhigh …），宿主给的 name 往往也是英文。
-				// 中文界面下补一份中文名，避免设置页里冒出 `high` 这种词和中文标签混排。
-				const isZh = t('nav') === zh.nav;
-				const effortText = (item) => {
-					const zhName = EFFORT_ZH_TEXT[String(item?.id ?? '').toLowerCase()];
-					const name = item?.name ?? item?.id ?? '';
-					return isZh && zhName ? zhName : name;
-				};
-				const effortName = (id) => {
-					const raw = String(id ?? '');
-					return (isZh ? (EFFORT_ZH_TEXT[raw.toLowerCase()] ?? raw) : raw);
-				};
+			// 推理等级的 id 是英文（low / medium / high / xhigh …），宿主给的 name 往往也是英文。
+			// 中文界面下补一份中文名，避免设置页里冒出 `high` 这种词和中文标签混排。
+			const isZh = t('nav') === zh.nav;
+			const effortText = (item) => {
+				const zhName = EFFORT_ZH_TEXT[String(item?.id ?? '').toLowerCase()];
+				const name = item?.name ?? item?.id ?? '';
+				return isZh && zhName ? zhName : name;
+			};
+			const effortName = (id) => {
+				const raw = String(id ?? '');
+				return (isZh ? (EFFORT_ZH_TEXT[raw.toLowerCase()] ?? raw) : raw);
+			};
 
 			if (!settings && !error && loading) {
 				return h('div', { style: { ...card, fontSize: 13 } }, msg(tx, 'loadingSettings', '正在读取审查设置…'));
@@ -852,7 +868,7 @@ window.__ModuleLoader__.load({
 					'div',
 					{ style: { ...card, fontSize: 13 } },
 					h('div', { style: { fontWeight: 600, marginBottom: 6 } }, t('title')),
-					h('div', { style: { fontSize: 12, color: '#c0392b', marginBottom: 10 } }, msg(tx, 'readFailed', '读取失败') + error),
+					h('div', { style: { fontSize: 12, color: '#c0392b', marginBottom: 10 } }, msg(tx, 'readFailed', '读取失败：') + error),
 					h(
 						'button',
 						{ type: 'button', style: buttonStyle, onClick: () => void loadSettings() },
@@ -870,8 +886,8 @@ window.__ModuleLoader__.load({
 					h('h2', { style: { fontSize: 15, fontWeight: 600, margin: 0 } }, t('title')),
 					h('div', { style: { ...muted, marginTop: 4 } }, t('intro')),
 				),
-				error ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, error) : null,
-				notice ? h('div', { style: { fontSize: 12, color: '#1f8b4c' } }, notice) : null,
+				error ? h('div', { role: 'alert', style: { fontSize: 12, color: '#c0392b' } }, error) : null,
+				notice ? h('div', { role: 'status', 'aria-live': 'polite', style: { fontSize: 12, color: '#1f8b4c' } }, notice) : null,
 
 				h(
 					'div',
@@ -1120,7 +1136,7 @@ window.__ModuleLoader__.load({
 					),
 					h('textarea', {
 						value: draft ?? '',
-							'aria-label': tx('promptCard'),
+						'aria-label': tx('promptCard'),
 						spellCheck: false,
 						onChange: (event) => setDraft(event.target.value),
 						style: {
@@ -1151,7 +1167,7 @@ window.__ModuleLoader__.load({
 						h('span', { style: { fontWeight: 600, flex: 1 } }, tx('cardProgress')),
 						h('span', { style: muted }, `${tx('refreshEvery')} · ${fmtTime(progress.data?.serverTime)}`),
 					),
-					progress.error && !progress.data ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `${tx('readFailed')}${progress.error}`) : null,
+					progress.error && !progress.data ? h('div', { role: 'alert', 'aria-live': 'polite', style: { fontSize: 12, color: '#c0392b' } }, `${tx('readFailed')}${progress.error}`) : null,
 					// 与浮层同一套三态：没数据不说「没有记录」，有旧数据要说旧（第 23 轮 P2-2）。
 					!progress.data && !progress.error ? h('div', { style: muted }, msg(tx, 'loading', '加载中…')) : null,
 					progress.error && progress.data
@@ -1223,7 +1239,7 @@ window.__ModuleLoader__.load({
 			inflightHint: '审查进行中，等这一轮结束',
 			held: '已按「中止」暂停：不会自动派遣，点「立即审查」继续。',
 			refreshEvery: '每 2 秒刷新',
-			readFailed: '进度读取失败：',
+			readFailed: '读取失败：',
 			emptyGates: '还没有审查记录。主 agent 写完代码、本轮结束后这里会出现第一条。',
 			pluginLog: '插件事件日志',
 			noTitle: '(无标题)',
@@ -1365,7 +1381,7 @@ window.__ModuleLoader__.load({
 			inflightHint: 'A review is running; wait for this round to finish',
 			held: 'Paused by “Abort”: nothing is dispatched automatically. Use “Review now” to continue.',
 			refreshEvery: 'refreshed every 2s',
-			readFailed: 'Could not read progress: ',
+			readFailed: 'Could not read: ',
 			emptyGates: 'No review record yet. The first entry appears after the main agent finishes a turn that changed files.',
 			pluginLog: 'Plugin event log',
 			noTitle: '(untitled)',

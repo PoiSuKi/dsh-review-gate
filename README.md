@@ -212,7 +212,26 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.35（当前交付版）
+### 0.1.36（当前交付版）
+
+### 0.1.36
+
+第 25 轮复审（`rg-2-jhja4-3`，pass，P0 0 / P1 0 / P2 11）后的取舍修复。按「并非所有 P2 都要修」的授权，只动了会真实影响行为、性能与可访问性的部分。
+
+- **重载后仍能看报告原文**：`handleReport` 在内存里找不到报告时，按 `saveReport()` 同一套文件名规则读 `reports/<id>.txt`；`stateFor` 在内存 `reports` 为空时回退用落盘的 `reportChars`。以前插件一重载，「查看原文」就整块消失，用户只剩错误文案里的一行路径。
+- **`ReportPeek` 失败可重试**：取原文失败后状态从 `done` 改成 `error`，再点开仍会请求，并多了一个「重试」按钮。宿主忙或路由瞬断一次就永久卡住的问题没了。
+- **裸值修补不再被死预筛拖住**：`extractJsonBlock` 里 `keyHits[keyHits.length - 1]` 取到的是 `[位置, 长度]` 数组，`start <= lastHit` 恒为 false，主循环的预筛其实一直没生效；改为「一个结论键名都没有就直接返回」，并删掉 `lastHit`。47 万字符的病态报告从 143 ms 降到十毫秒级。
+- **失败补丁的部分落地判定收窄**：字符串型参数必须真的像补丁（`*** Begin Patch` / `diff --git`）才走 mtime 启发式，避免 `write` / `edit` 的原子失败把「刚才恰好改过同一文件」记成本轮改动。
+- **保存设置不再清空模型目录缓存**：勾一个复选框就重新枚举全部供应商的模型列表没有必要，60 秒 TTL 现在真的有效。
+- **写盘改成真正的尾随去抖**：`persist()` 之前是 400 ms 节流（持续写入时每 400 ms 同步全量序列化一次），现在每次 `touch` 重排计时，并加 5 秒上限兜底。
+- **流水账不再每次都 `statSync`**：字节数在内存里累计，超过 512 KB 才真正截断一次。
+- **闸门多了第二梯队淘汰**：有审查记录的会话不再永久占位，`MAX_GATES` 重新生效，`state.json` 不会随使用时长无限增长。
+- **可访问性**：设置页的保存失败 / 成功提示与进度读取失败提示补上 `role=alert` / `role=status`；`ReportPeek` 的失败态有可见的重试入口。
+- **词典兜底与词条对齐**：新增用例把 `msg(tx, 'key', '兜底')` 的兜底字面量与 `zh[key]` 逐条比对，当场抓出 `readFailed` 的措辞漂移并修掉。
+- **测试**：`slimFinding` 进回归（300 字截断、`previous` 不落盘、`undefined` 输入），`node --test test/parse.test.mjs test/i18n.test.mjs` 共 31 条全过。
+- **刻意不修**：`index.js` 里几处 JSDoc 与被说明声明的相对位置（纯注释，零行为影响）；`client.js` 拼模板时用的全角标点（英文界面下显示成 `Reset gate（clear history）`，属文案润色）；宿主下发的 `lastError` / `record.error` / `model.source` 等中文文案在英文界面下的混排（需要宿主侧补机器可读 code，改动面跨协议）。
+
+### 0.1.35
 
 这一版按第 23 轮审查报告修了 1 条 P1 与 9 条 P2，其余 4 条按「不影响功能、只动注释与一次性脚本」的理由明确不修（见末节）。
 

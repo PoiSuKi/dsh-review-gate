@@ -118,12 +118,21 @@ function ensureDataDir() {
 	}
 }
 
+/** 流水账的字节数在内存里累计：每次写都 `statSync` 一次会随工具调用放大成同步 I/O。 */
+let journalBytes = 0;
+
 /** 写一行流水账；失败静默（不能让日志拖垮审查）。 */
 function journal(kind, data) {
 	try {
 		if (!ensureDataDir()) return;
-		if (statSync(JOURNAL_PATH, { throwIfNoEntry: false })?.size > 512 * 1024) writeFileSync(JOURNAL_PATH, '');
-		appendFileSync(JOURNAL_PATH, `${JSON.stringify({ at: new Date().toISOString(), kind, ...data })}\n`, 'utf8');
+		const line = `${JSON.stringify({ at: new Date().toISOString(), kind, ...data })}\n`;
+		if (journalBytes === 0) journalBytes = statSync(JOURNAL_PATH, { throwIfNoEntry: false })?.size ?? 0;
+		if (journalBytes > 512 * 1024) {
+			writeFileSync(JOURNAL_PATH, '');
+			journalBytes = 0;
+		}
+		appendFileSync(JOURNAL_PATH, line, 'utf8');
+		journalBytes += Buffer.byteLength(line, 'utf8');
 	} catch {
 		// 只读安装目录 / 磁盘满 都会走到这里，忽略。
 	}
@@ -670,7 +679,10 @@ function extractJsonBlock(text) {
 	// 这里必须用 `keyHits`（一次性扫全篇得到的键名位置表），不能再用 `text.indexOf(key, start)`：
 	// 报告根本没给结论 JSON 时（正是解析失败最常见的样本），每个起点都要从自己一直扫到文末，
 	// 3000 个起点 × 2 个键 ≈ 1.7 亿次字符比较，和上一版被修掉的 O(n²) 同一量级（第 23 轮 P2-1）。
-	const lastHit = keyHits.length > 0 ? keyHits[keyHits.length - 1] : -1;
+	// 一个结论键名都没出现时，后面的每次 `tryStart` 都一定失败：直接收工。
+	// 旧实现把 `keyHits[keyHits.length - 1]` 当成下标（实际是 `[位置, 长度]` 数组），
+	// `start <= lastHit` 恒为 false，预筛整段成了死代码（第 24 轮 P2-14）。
+	if (keyHits.length === 0) return undefined;
 	let tried = 0;
 	// 顶层起点只豁免最近 24 个：报告里的代码片段在纯文本层面也是「深度 0 的花括号」，
 	// 全部豁免等于把预筛作废（几千个起点又回到 O(n²)）。而真正的结论对象总在文末。
@@ -678,8 +690,7 @@ function extractJsonBlock(text) {
 	for (const start of ordered) {
 		if (tried >= 400) break;
 		// 顶层起点必须试：它们只可能有三五个，窗口是给「几千个嵌套花括号」省时间用的。
-		// 最后一个键名之后的起点（结论对象自己的开头）直接放行，别再查窗口。
-		if (!exempt.has(start) && start <= lastHit && !keyNear(start)) continue;
+		if (!exempt.has(start) && !keyNear(start)) continue;
 		tried += 1;
 		const parsed = tryStart(start);
 		if (parsed) return parsed;
@@ -1189,6 +1200,21 @@ function createEngine(ctx) {
 					.filter((item) => item.rootSessionId !== rootSessionId && item.dirty.size === 0 && item.findings.length === 0 && !inflight.has(item.rootSessionId) && !pending.has(item.rootSessionId) && !item.holdUntilManual)
 					.sort((a, b) => a.updatedAt - b.updatedAt)[0];
 				if (victim) gates.delete(victim.rootSessionId);
+				else {
+					// 一轮审查之后 findings 会永久保留（只有手动重开才会清），于是每个被审过
+					// 的会话都占一个闸门、永远淘汰不掉，`MAX_GATES` 实际失效；`persistNow`
+					// 每次全量序列化这些闸门，`state.json` 会涨到 MB 级（第 24 轮 P2-16）。
+					// 第二梯队：腾掉「最久没动、当前没在跑、且没有 open 的 P0/P1」的闸门。
+					const stale = [...gates.values()]
+						.filter((item) => item.rootSessionId !== rootSessionId
+							&& !inflight.has(item.rootSessionId)
+							&& !pending.has(item.rootSessionId)
+							&& !item.holdUntilManual
+							&& item.phase !== 'awaiting-fix'
+							&& !item.findings.some((finding) => finding.status !== 'fixed' && (item.blockOn ?? ['P0', 'P1']).includes(finding.severity)))
+						.sort((a, b) => a.updatedAt - b.updatedAt)[0];
+					if (stale) gates.delete(stale.rootSessionId);
+				}
 			}
 		}
 		gate.updatedAt = now();
@@ -1275,6 +1301,8 @@ function createEngine(ctx) {
 	// ------------------------------------------------------------------ 状态落盘
 
 	let persistTimer;
+	/** 第一次被 touch 的时间点：去抖最长拖 5 秒，避免持续写入时永远不落盘。 */
+	let persistDeadline;
 
 	/**
 	 * 落盘只保留「重载后能接上」所需的最小集合。
@@ -1349,6 +1377,7 @@ function createEngine(ctx) {
 
 	const persistNow = () => {
 		persistTimer = undefined;
+		persistDeadline = undefined;
 		try {
 			mkdirSync(DATA_DIR, { recursive: true });
 			const rows = [...gates.values()].map(serializeGate);
@@ -1358,10 +1387,15 @@ function createEngine(ctx) {
 		}
 	};
 
-	/** 写盘去抖：`touch()` 在一轮里会被调用几十次，没必要每次都写。 */
+	/**
+	 * 写盘去抖：`touch()` 在一轮里会被调用几十次，没必要每次都写。
+	 * 必须是**尾随**去抖（每次 touch 重排计时），否则持续写入时退化成固定每 400ms
+	 * 一次同步全量序列化；同时用 5 秒上限兜住「一直在写、永远不停顿」的情况。
+	 */
 	const persist = () => {
-		if (persistTimer !== undefined) return;
-		persistTimer = setTimeout(persistNow, 400);
+		if (persistDeadline === undefined) persistDeadline = now() + 5000;
+		if (persistTimer !== undefined) clearTimeout(persistTimer);
+		persistTimer = setTimeout(persistNow, Math.max(0, Math.min(400, persistDeadline - now())));
 		persistTimer?.unref?.();
 	};
 
@@ -2177,8 +2211,13 @@ function createEngine(ctx) {
 			// 误记成本轮改动。判据是参数里出现了补丁文本键。
 			// `extractPaths` 同时吃「对象里带补丁文本键」和「参数本身就是补丁字符串」两种形状；
 			// 这里只认对象型，字符串型补丁的多文件部分落地就会被误判成原子失败（第 23 轮 P2-2）。
+			// 字符串型的补丁参数只可能是补丁本身（`apply_patch` 直接吃整段文本）。这里必须
+			// 认出补丁文本的形状再采信：`write` / `edit` 把内容放在字符串里时，它们的失败
+			// 是原子失败，硬去 stat 只会把「刚才恰好改过同一文件」误记成本轮改动
+			// （第 24 轮 P2-15）。
 			const patchLike = typeof info.input === 'string'
-				|| PATCH_TEXT_KEYS.some((key) => typeof info.input?.[key] === 'string');
+				? /^\*\*\* Begin Patch/mu.test(info.input) || /^diff --git /mu.test(info.input)
+				: PATCH_TEXT_KEYS.some((key) => typeof info.input?.[key] === 'string');
 			const failedRoot = rootSessionOf(info.sessionId);
 			const failedGate = patchLike ? gateOf(failedRoot) : undefined;
 			if (failedGate) ensureCwd(failedGate, info.sessionId);
@@ -2459,8 +2498,11 @@ function createEngine(ctx) {
 						suggestion: typeof item.suggestion === 'string' ? item.suggestion.slice(0, 300) : undefined,
 					})),
 					// 插件重载后 record.reports 会被清空（serializeGate 只留字符数），
-					// 这时再输出 reportChars 会让 UI 显示「查看原文」却点不出内容。
-					reportChars: record.reports?.length ? record.reports.map((text) => text.length) : [],
+					// 这时再输出内存里的长度会让 UI 显示「查看原文」却点不出内容；
+					// 回退到落盘的 reportChars，配合 handleReport 读文件兜底（第 24 轮 P2-3）。
+					reportChars: record.reports?.length
+						? record.reports.map((text) => text.length)
+						: Array.isArray(record.reportChars) ? record.reportChars : [],
 				})),
 			})),
 		};
@@ -2549,7 +2591,9 @@ function createEngine(ctx) {
 		} catch (error) {
 			return Response.json({ ok: false, error: describeSettingsFailure(error, ns) }, { status: 500 });
 		}
-		catalogCache = undefined;
+		// 目录只取决于宿主配置，与本插件保存的开关/轮次/提示词无关：前端每个复选框
+		// onChange 都会 save，这里再清缓存就等于把 60 秒 TTL 作废，勾一下重拉一遍全部
+		// 供应商的模型列表（第 24 轮 P2-2）。
 		const prefs = readPrefs(ctx);
 		return Response.json({
 			ok: true,
@@ -2621,7 +2665,17 @@ function createEngine(ctx) {
 			const record = gate.records.find((row) => row.id === reviewId);
 			if (record) return Response.json({ ok: true, id: reviewId, round: record.round, reports: record.reports ?? [] });
 		}
-		return Response.json({ ok: false, error: '找不到这一轮报告。' }, { status: 404 });
+		// 插件重载后 `record.reports` 已被清空（状态文件只留字符数），但解析失败时
+		// `saveReport()` 早把全文写到了 `reports/<id>.txt`。旧实现只查内存，于是
+		// 界面上那个「查看原文」按钮在重载后既点不开也不报错 —— 用户失去唯一的排障入口
+		// （第 24 轮 P2-3）。这里按同一个清洗规则拼出文件名，读不到才 404。
+		try {
+			const file = join(DATA_DIR, 'reports', `${String(reviewId).replace(/[^\w.-]+/gu, '_')}.txt`);
+			const text = readFileSync(file, 'utf8');
+			return Response.json({ ok: true, id: reviewId, round: null, reports: [text] });
+		} catch {
+			return Response.json({ ok: false, error: '找不到这一轮报告。' }, { status: 404 });
+		}
 	};
 
 	const handleAbort = async (request) => {
