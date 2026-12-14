@@ -1,6 +1,6 @@
 # 验收对照（需求 1–6 → 代码 → 运行路径）
 
-包：`dsh-review-gate@0.1.3` · 命名空间 `dsh-review-gate` · 入口 `index.js`（Host）+ `client.js`（Browser）
+包：`dsh-review-gate@0.1.6` · 命名空间 `dsh-review-gate` · 入口 `index.js`（Host）+ `client.js`（Browser）
 
 ## 1. 触发：主 agent 派 agent 写完代码后，插件按设置里的模型独立派 agent 审查
 
@@ -57,6 +57,12 @@
 4. **"修改完成"的判定**：`status !== 'fixed'` 的条目按严重度计数，`blockOn` 里任意一级 > 0 → 不放行；全 0 → `passed`（**保留**这一轮的非阻断问题供 UI 展示，下一批改动开始时才清空）。`status` 由审查员在核对过改动后给出（`fixed` 必须能指出改在哪、跑了什么验证），插件只做计数与闸门，不替模型宣布完成；
 5. `round >= maxRounds`（默认 3）仍有阻断问题 → `blocked`，停止自动复审；审查自身失败（无模型 / 并发满 / 超时 / 中止）→ `failed` + `lastError`，不推进轮次。
 
+补齐的三条硬规则（0.1.6，均为第 2 轮复审查出的真实缺口）：
+
+- **只认最后一个结论块**：`extractJsonBlock()` 只看报告末尾的 ```json 块，且要求对象、含 `findings`/`verdict`、非数组；该块损坏时不再回退到更早的块（复审提示里会回显旧问题数组，退回去等于拿旧 JSON 当结论）。
+- **失败不消费改动**：`finalizeRound()` 仅在 `stopReason === 'completed'` 时才写 `findings/counts/round` 并清 `dirty`；`failed` / 超时 / 截断 / `unparsed` 一律保留，主 agent 下次空闲自动重试。`blocked` 之后只有手动「立即审查」能再派。
+- **漏报即未修**：复审轮里上一轮未 `fixed` 且本轮报告未提及的条目，补记 `status: "unverified"` 并计入阻断（本地小模型漏条很常见，漏一条就等于放行一条没修的问题）。
+
 ## 6. 进度可视化
 
 | 入口 | 位置 | 刷新 |
@@ -66,7 +72,7 @@
 | 设置页进度区 | 设置 →「交付前审查」底部 | 2s 轮询 `GET /api/review-gate/state` |
 | 流水账 | `review-gate.journal.jsonl`（`apply` / `log` / `idle`） | 文件追加，无鉴权也能看 |
 
-`GET /api/review-gate/state` 返回：`gates[]`（`rootSessionId`、`phase`、`round/maxRounds`、`counts`、`blockOn`、`scope`、`dirtyFiles`、`model`、`findings[]`、`records[]`、`lastError`、`updatedAt`、`inflight`）、`log[]`、`prefs`、`inflight`。
+`GET /api/review-gate/state` 返回：`gates[]`（`rootSessionId`、`phase`、`round/maxRounds`、`counts`、`blockOn`、`scope`、`dirtyFiles`、`model`、`findings[]`、`records[]`、`lastError`、`updatedAt`、`inflight`）、`log[]`、`prefs`、`inflight`。报告全文不进 `state`（只带 `reportChars`），需要原文时按需取 `GET /api/review-gate/report?id=<reviewId>`。
 
 ## 开箱可用 / 可运行性证据
 

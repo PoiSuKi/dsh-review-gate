@@ -20,7 +20,7 @@
 
 import z from '@deepseek-ai/schemastery';
 import { appendFileSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_PROMPT, RECHECK_BLOCK, REPORT_CONTRACT } from './prompt-default.mjs';
 
@@ -49,6 +49,7 @@ const MODELS_PATH = '/api/review-gate/catalog';
 const EFFORTS_PATH = '/api/review-gate/efforts';
 const STATE_PATH = '/api/review-gate/state';
 const RUN_PATH = '/api/review-gate/run';
+const REPORT_PATH = '/api/review-gate/report';
 const ABORT_PATH = '/api/review-gate/abort';
 
 /** 独立上下文 provider：`dsh-subagent-spawn-in-process` 的默认注册名。 */
@@ -69,6 +70,16 @@ const WRITE_TOOLS = new Set([
 	'patch',
 	'notepad_write',
 ]);
+
+/**
+ * 判定一次工具调用是不是「写文件」。
+ * 宿主里同一个能力可能有多个别名（`apply_patch` / `dsh_apply_patch` / `patch`），
+ * 所以除了精确匹配，还对补丁类工具做后缀匹配，避免换了前缀就漏记。
+ */
+function isWriteTool(name) {
+	if (WRITE_TOOLS.has(name)) return true;
+	return /(?:^|[_-])(?:write|edit|patch)(?:_file)?$/u.test(name);
+}
 
 /** 每轮最多带进提示词的文件数，防止提示词爆炸。 */
 const MAX_PROMPT_FILES = 40;
@@ -115,6 +126,8 @@ export const Config = z.object({
 	autoRecheck: z.boolean().volatile(),
 	/** 触发范围：'any' = 只要本轮结束时有未审改动就审（谁写的都审，默认）；'subagent' = 只审子 agent 写的。 */
 	triggerScope: z.string().volatile(),
+	/** 审查范围：'code' = 只审代码文件（默认）；'all' = 本轮写过的所有文件都审。 */
+	reviewScope: z.string().volatile(),
 });
 
 /** 默认值：读不到活配置时用它，也是设置页「恢复默认」的目标。 */
@@ -129,6 +142,7 @@ const DEFAULTS = Object.freeze({
 	prompt: DEFAULT_PROMPT,
 	autoRecheck: true,
 	triggerScope: 'any',
+	reviewScope: 'code',
 });
 
 /** 只有 connection 是硬依赖：路由挂在浏览器连接通道上。 */
@@ -145,12 +159,17 @@ const boolOf = (value, fallback) => (typeof value === 'boolean' ? value : fallba
 const strOf = (value, fallback) => (typeof value === 'string' ? value : fallback);
 
 /** 归一化阻断等级集合。 */
-function parseBlockOn(text) {
-	const parts = String(text ?? '')
+function parseBlockOn(text, fallback = ['P0', 'P1']) {
+	// 「字段缺失」和「用户把三个等级全取消」是两件事，必须先分开：
+	// 从没保存过设置的安装里，blockOn 是 undefined，此时必须用默认值 ——
+	// 否则默认安装的 blockOn 会是空集合，P0 报告也会被判成 passed。
+	if (text === undefined || text === null) return fallback;
+	const parts = String(text)
 		.split(/[,\s]+/u)
 		.map((part) => part.trim().toUpperCase())
 		.filter((part) => SEVERITIES.includes(part));
-	return parts.length > 0 ? [...new Set(parts)] : ['P0', 'P1'];
+	if (parts.length > 0) return [...new Set(parts)];
+	return String(text).trim().length === 0 ? [] : fallback;
 }
 
 /** 读活配置：`fiber.entry.options.config` 是当前行配置，而不是激活快照。 */
@@ -158,18 +177,20 @@ function readPrefs(ctx) {
 	const live = ctx.fiber?.entry?.options?.config ?? {};
 	const pick = (key) => (live?.[key] === undefined || live?.[key] === null ? DEFAULTS[key] : live[key]);
 	const prompt = String(pick('prompt') ?? '').trim();
+	const blockOn = parseBlockOn(live?.blockOn);
 	return {
 		enabled: boolOf(pick('enabled'), DEFAULTS.enabled),
 		provider: String(pick('provider') ?? '').trim(),
 		model: String(pick('model') ?? '').trim(),
 		reasoningEffort: String(pick('reasoningEffort') ?? '').trim(),
 		team: boolOf(pick('team'), DEFAULTS.team),
-		blockOn: parseBlockOn(pick('blockOn')),
-		blockOnText: parseBlockOn(pick('blockOn')).join(','),
+		blockOn,
+		blockOnText: blockOn.join(','),
 		maxRounds: clampInt(pick('maxRounds'), 1, 6, DEFAULTS.maxRounds),
 		prompt: prompt.length > 0 ? prompt : DEFAULTS.prompt,
 		autoRecheck: boolOf(pick('autoRecheck'), DEFAULTS.autoRecheck),
 		triggerScope: parseTriggerScope(pick('triggerScope')),
+		reviewScope: parseReviewScope(pick('reviewScope')),
 	};
 }
 
@@ -178,6 +199,13 @@ function parseTriggerScope(value) {
 	const text = String(value ?? '').trim().toLowerCase();
 	if (text === 'subagent' || text === 'agent' || text === 'child') return 'subagent';
 	return 'any';
+}
+
+/** 'code'（默认）＝只审代码文件；'all' ＝本轮写过的所有文件都审。 */
+function parseReviewScope(value) {
+	const text = String(value ?? '').trim().toLowerCase();
+	if (text === 'all' || text === 'any' || text === 'every') return 'all';
+	return 'code';
 }
 
 /** 设置命名空间：短 id，否则 settings.update 会报 `No configurable plugin entry`。 */
@@ -210,6 +238,8 @@ function describeSettingsFailure(error, ns) {
 
 /** 从 ContentBlock[] 里抽出纯文本。 */
 function textOf(blocks) {
+	// 有些 provider 直接把 output 作为字符串返回（不是 ContentBlock[]），当成空会误判成「没有报告」。
+	if (typeof blocks === 'string') return blocks.trim();
 	if (!Array.isArray(blocks)) return '';
 	return blocks
 		.map((block) => {
@@ -232,14 +262,23 @@ function textOf(blocks) {
 function extractJsonBlock(text) {
 	if (typeof text !== 'string') return undefined;
 	const blocks = [...text.matchAll(/```(?:json)?\s*\n([\s\S]*?)```/gu)];
-	for (let i = blocks.length - 1; i >= 0; i -= 1) {
-		const raw = blocks[i][1].trim();
+	// 只认「最后一个」围栏块，且必须有 findings / verdict 之一、不能是数组。
+	// 复审提示里会回显上一轮的问题数组，正文里也可能贴出任意对象 ——
+	// 一旦允许回退到更早的块，就等于拿别人的 JSON 当结论，会把 fail 判成 pass。
+	if (blocks.length > 0) {
+		const raw = blocks[blocks.length - 1][1].trim();
 		try {
 			const parsed = JSON.parse(raw);
-			if (parsed && typeof parsed === 'object') return parsed;
+			if (
+				parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+				&& (parsed.findings !== undefined || parsed.verdict !== undefined)
+			) return parsed;
 		} catch {
-			// 不是合法 JSON：继续往前找。
+			// 最后一个块不是合法 JSON：直接判 unparsed。
 		}
+		// 有围栏块就以它为准，绝不进正文兜底 —— 兜底会扫到更早的围栏块，
+		// 那里可能是复审回显的旧结论，也可能是提示词里的格式示例。
+		return undefined;
 	}
 	// 兜底：正文里裸露的对象（只认看起来像审查结论的那些）。
 	const anchors = ['"findings"', '"verdict"', '"reviewId"'];
@@ -330,7 +369,101 @@ function countOpen(findings) {
 	return counts;
 }
 
+/**
+ * 「只审代码」的扩展名白名单：前端 + 后端 + 系统/脚本/配置，覆盖近乎所有语言。
+ * 文档（.md/.docx/.pdf/.pptx/.xlsx）、图片、音视频、压缩包、产物与锁文件都不在这里，
+ * 因此 README / Word / 设计稿这类「无关紧要的写文件」不会触发审查。
+ */
+const CODE_EXTENSIONS = new Set([
+	// 前端 / 模板 / 样式
+	'js', 'mjs', 'cjs', 'jsx', 'ts', 'mts', 'cts', 'tsx', 'vue', 'svelte', 'astro', 'html', 'htm', 'xhtml',
+	'css', 'scss', 'sass', 'less', 'styl', 'stylus', 'pcss', 'wasm', 'wat', 'coffee', 'elm', 'pug', 'jade',
+	'ejs', 'hbs', 'handlebars', 'njk', 'liquid', 'twig', 'erb', 'haml', 'slim',
+	// 后端 / 系统 / 移动端
+	'py', 'pyi', 'pyx', 'rb', 'rake', 'php', 'phtml', 'java', 'kt', 'kts', 'scala', 'sc', 'groovy', 'clj',
+	'cljs', 'cljc', 'go', 'rs', 'c', 'h', 'cc', 'cpp', 'cxx', 'hpp', 'hh', 'hxx', 'cs', 'csx', 'fs', 'fsx',
+	'vb', 'swift', 'm', 'mm', 'dart', 'lua', 'pl', 'pm', 't', 'r', 'jl', 'ex', 'exs', 'erl', 'hrl', 'hs',
+	'lhs', 'sol', 'move', 'zig', 'nim', 'v', 'sv', 'svh', 'vhd', 'vhdl', 'asm', 's', 'f', 'f90', 'f95',
+	'pas', 'd', 'cr', 'bal', 'graphql', 'gql', 'proto', 'thrift', 'capnp', 'avdl', 'sql', 'psql', 'plsql',
+	// 脚本 / 配置 / 基础设施
+	'sh', 'bash', 'zsh', 'fish', 'ksh', 'csh', 'ps1', 'psm1', 'psd1', 'bat', 'cmd', 'awk', 'tcl', 'vbs',
+	'json', 'jsonc', 'json5', 'jsonl', 'ndjson', 'yml', 'yaml', 'toml', 'ini', 'cfg', 'conf', 'properties',
+	'env', 'xml', 'xsd', 'xsl', 'xslt', 'plist', 'tf', 'tfvars', 'hcl', 'nix', 'gradle', 'cmake', 'mk',
+	'mak', 'dockerfile', 'containerfile', 'service', 'rules', 'bzl', 'bazel', 'lock',
+	// 其它语言 / JVM 字节码源
+	'ada', 'adb', 'ads', 'cob', 'cbl', 'frm', 'bas', 'pro', 'sch', 'ino', 'pde', 'sml', 'ml', 'mli',
+]);
+
+/** 没有扩展名但明确是代码/构建脚本的文件名（小写比较）。 */
+const CODE_BARE_NAMES = new Set([
+	'dockerfile', 'containerfile', 'makefile', 'gnumakefile', 'cmakelists.txt', 'rakefile', 'gemfile',
+	'podfile', 'brewfile', 'vagrantfile', 'jenkinsfile', 'procfile', 'justfile', 'taskfile', 'caddyfile',
+	'build', 'build.bazel', 'workspace', 'workspace.bazel', 'go.mod', 'go.sum', 'cargo.toml', 'cargo.lock',
+	'package.json', 'tsconfig.json', 'jsconfig.json', 'composer.json', 'requirements.txt', 'pyproject.toml',
+	'pipfile', 'pipfile.lock', 'poetry.lock', 'yarn.lock', 'pnpm-lock.yaml', 'package-lock.json',
+	'.gitignore', '.gitattributes', '.dockerignore', '.editorconfig', '.npmrc', '.yarnrc', '.nvmrc',
+	'.babelrc', '.eslintrc', '.prettierrc', '.stylelintrc', '.env', '.env.local', '.env.example',
+	'.env.development', '.env.production', '.env.test',
+]);
+
+/**
+ * 判断一个写入路径是不是「代码」。只看文件名，不看目录 ——
+ * 所以 `src/README.md` 照样不算代码，`docs/api.ts` 照样算。
+ */
+function isCodeFile(file) {
+	const name = basename(String(file ?? '').replaceAll('\\', '/')).toLowerCase();
+	if (name.length === 0) return false;
+	if (CODE_BARE_NAMES.has(name)) return true;
+	const dot = name.lastIndexOf('.');
+	if (dot <= 0) return name.startsWith('.env');
+	return CODE_EXTENSIONS.has(name.slice(dot + 1));
+}
+
+/**
+ * 补丁类工具的路径来源：`apply_patch` 之类的参数是**整段补丁文本**（`{ input: '*** Begin Patch …' }`），
+ * 既没有 `file_path` 字段，也不是 JSON —— 只看字段名会一个文件都抠不到，
+ * 于是「用补丁改代码」的批次永远不会进闸门。这里按补丁自身的标记行解析。
+ */
+const PATCH_PATH_PATTERNS = [
+	/^\*\*\* (?:Add|Update|Delete) File:[ \t]*(.+?)[ \t]*$/gmu,
+	/^\*\*\* Move to:[ \t]*(.+?)[ \t]*$/gmu,
+	/^\+\+\+[ \t]+(?:b\/)?(.+?)[ \t]*$/gmu,
+	/^diff --git a\/(.+?) b\//gmu,
+	/^Index:[ \t]+(.+?)[ \t]*$/gmu,
+];
+
+/** 从补丁文本里抽出被改写的文件路径；`/dev/null` 之类忽略。 */
+function extractPatchPaths(text) {
+	const paths = new Set();
+	for (const pattern of PATCH_PATH_PATTERNS) {
+		pattern.lastIndex = 0;
+		for (const match of String(text).matchAll(pattern)) {
+			const value = (match[1] ?? '').trim();
+			if (value.length === 0 || value.length > 400) continue;
+			if (value === '/dev/null' || value === 'dev/null') continue;
+			paths.add(value);
+		}
+	}
+	return [...paths];
+}
+
 /** 把「工具调用参数」里可能的文件路径抠出来。 */
+/** 工具参数里直接写着单个文件路径的键。 */
+const PATH_KEYS = ['file_path', 'filePath', 'path', 'filename', 'file', 'target', 'targetPath'];
+
+/** 工具参数里放着路径数组的键（元素可以是字符串，也可以是 `{ path }` / `{ file }`）。 */
+const PATH_LIST_KEYS = ['files', 'paths', 'changes'];
+
+/**
+ * 工具参数里可能塞着整段补丁文本的键。
+ * 只收 `input`/`patch`/`diff`：`write` 的 `content` 是**文件正文**，里面出现
+ * `+++ b/x.ts`、`Index: a.py` 这种行时会被当成补丁标记，凭空多出几个不存在的文件。
+ */
+const PATCH_TEXT_KEYS = ['input', 'patch', 'diff'];
+
+/** 字符串参数里内联 JSON 的兜底正则：`{"file_path":"a.js"}` 这种被序列化进字符串的情况。 */
+const INLINE_PATH_PATTERN = /"(?:file_path|filePath|path|filename|file)"\s*:\s*"([^"]+)"/gu;
+
 function extractPaths(input) {
 	const paths = new Set();
 	const consider = (value) => {
@@ -339,26 +472,35 @@ function extractPaths(input) {
 		if (trimmed.length === 0 || trimmed.length > 400) return;
 		paths.add(trimmed);
 	};
+	/** 整段补丁文本（apply_patch / unified diff）走这里。 */
+	const considerPatch = (value) => {
+		if (typeof value !== 'string' || value.length === 0) return;
+		for (const file of extractPatchPaths(value)) paths.add(file);
+	};
 	let args = input;
 	if (typeof args === 'string') {
 		try {
 			args = JSON.parse(args);
 		} catch {
-			for (const match of String(input).matchAll(/"(?:file_path|filePath|path|filename|file)"\s*:\s*"([^"]+)"/gu)) {
+			considerPatch(String(input));
+			for (const match of String(input).matchAll(INLINE_PATH_PATTERN)) {
 				consider(match[1]);
 			}
 			return [...paths];
 		}
 	}
 	if (args && typeof args === 'object') {
-		for (const key of ['file_path', 'filePath', 'path', 'filename', 'file', 'target', 'targetPath']) {
+		for (const key of PATH_KEYS) {
 			consider(args[key]);
 		}
-		for (const key of ['files', 'paths', 'changes']) {
+		for (const key of PATH_LIST_KEYS) {
 			const value = args[key];
 			if (Array.isArray(value)) {
 				for (const item of value) consider(typeof item === 'string' ? item : item?.path ?? item?.file);
 			}
+		}
+		for (const key of PATCH_TEXT_KEYS) {
+			considerPatch(args[key]);
 		}
 	}
 	return [...paths];
@@ -451,6 +593,8 @@ function createEngine(ctx) {
 	const reviewerIds = new Set();
 	const inflight = new Map();
 	const log = [];
+	/** 每个工具名只提示一次「写文件但抠不到路径」，避免刷屏。 */
+	const warnedTools = new Set();
 
 	const service = (key) => {
 		try {
@@ -515,8 +659,13 @@ function createEngine(ctx) {
 		const root = rootOf(sessionId);
 		const gate = gateOf(root);
 		if (reviewerIds.has(sessionId)) return;
+		// 审查范围：默认「只审代码」——写 README / Word / 设计稿这类文件不惊动审查员；
+		// 想连文档一起审就把设置里的 reviewScope 改成 'all'。
+		const scope = readPrefs(ctx).reviewScope;
+		const kept = scope === 'all' ? files : files.filter((file) => isCodeFile(file));
+		const skipped = files.length - kept.length;
 		let added = 0;
-		for (const file of files) {
+		for (const file of kept) {
 			if (!gate.dirty.has(file)) {
 				gate.dirty.add(file);
 				added += 1;
@@ -528,6 +677,7 @@ function createEngine(ctx) {
 		if (sessionId !== root) gate.fromSubagent = true;
 		touch(gate);
 		if (added > 0) pushLog(`${sessionId === root ? '主会话' : '子 agent'} 写入 ${added} 个文件`);
+		else if (skipped > 0) pushLog(`跳过 ${skipped} 个非代码文件（当前是「只审代码」，可在设置里改成「全部」）`);
 	};
 
 	// ------------------------------------------------------------------ 模型选择
@@ -678,29 +828,32 @@ function createEngine(ctx) {
 		if (gate.records.length > MAX_RECORDS_PER_GATE) gate.records.splice(0, gate.records.length - MAX_RECORDS_PER_GATE);
 		gate.lastReviewAt = now();
 		gate.lastError = record.error;
-
-		const findings = record.findings;
-		gate.findings = findings;
-		gate.counts = record.counts;
-		gate.scope = record.files;
 		gate.model = record.model;
-		gate.round = record.round;
 
 		if (record.stopReason !== 'completed') {
+			// 失败 / 超时 / 被截断 / 报告不可解析：结论不可信，于是
+			// ① 不覆盖上一轮的 findings、counts、round（否则设置页的问题清单会消失，
+			//    下一轮也拿不到复审上下文）；② 不消费 dirty（否则这批文件被当成「已审」，
+			//    之后 idle 直接返回，永远不会自动重试）。
 			gate.phase = 'failed';
-		} else {
-			const blocking = gate.blockOn.some((severity) => (record.counts[severity] ?? 0) > 0);
-			if (!blocking) {
-				gate.phase = 'passed';
-				// 放行但保留这一轮的非阻断问题（例如 P2），UI 上还能看到，方便顺手清掉；
-				// 下一批改动开始时 dispatch 会把它清空，不会污染新闸门。
-			} else if (record.round >= gate.maxRounds) {
-				gate.phase = 'blocked';
-			} else {
-				gate.phase = 'awaiting-fix';
-			}
+			touch(gate);
+			pushLog(`第 ${record.round} 轮失败：${record.error ?? record.stopReason}（该批改动保留，下次空闲自动重试）`);
+			return;
 		}
-		// 只清掉「这一轮真正审过」的脏标记：审查期间主 agent 新写的文件要留到下一轮。
+
+		gate.findings = record.findings;
+		gate.counts = record.counts;
+		gate.scope = record.files;
+		gate.round = record.round;
+		const blocking = gate.blockOn.some((severity) => (record.counts[severity] ?? 0) > 0);
+		if (!blocking) {
+			gate.phase = 'passed';
+		} else if (record.round >= gate.maxRounds) {
+			gate.phase = 'blocked';
+		} else {
+			gate.phase = 'awaiting-fix';
+		}
+		// 只清掉「这一轮真正送进提示词」的脏标记：审查期间主 agent 新写的文件要留到下一轮。
 		for (const file of record.reviewedDirty ?? []) gate.dirty.delete(file);
 		touch(gate);
 		pushLog(`第 ${record.round} 轮完成：${gate.phase}（P0=${record.counts.P0} P1=${record.counts.P1} P2=${record.counts.P2}）`);
@@ -709,7 +862,7 @@ function createEngine(ctx) {
 	/**
 	 * 派一轮审查。`reason` 只用于日志与 UI；真正的判定在 finalizeRound。
 	 */
-	const dispatch = async (gate, options = {}) => {
+	const runReview = async (gate, options = {}) => {
 		if (inflight.has(gate.rootSessionId)) return;
 		const prefs = readPrefs(ctx);
 		if (!prefs.enabled && !options.force) return;
@@ -729,6 +882,18 @@ function createEngine(ctx) {
 
 		const agent = resolveAgent(agents, gate.rootSessionId);
 		if (!agent) throw new Error('找不到主会话的 Agent 对象，无法把它作为审查结果的父级。');
+		// 提示词里的 `line` 契约是「相对 cwd」，所以 cwd 必须是真的主会话工作目录，
+		// 而不是一直写着「未知」——否则审查员给出的行号没法核对。
+		// 宿主把父会话工作目录放在 `agent.session.header.cwd`（子 agent 的 session meta 就是用这个），
+		// 其它形状只是不同版本上的兜底。
+		gate.cwd = agent?.session?.header?.cwd ?? agent?.cwd ?? agent?.options?.cwd ?? agent?.session?.cwd ?? gate.cwd;
+		if (!gate.cwd) {
+			try {
+				gate.cwd = (await service('workingDirectory')?.ensure?.(agent)) ?? gate.cwd;
+			} catch {
+				// 拿不到就留空，提示词会写「未知」，不编造路径。
+			}
+		}
 
 		const route = await resolveRoute(prefs, agent);
 		if (!route) {
@@ -739,9 +904,15 @@ function createEngine(ctx) {
 			throw new Error(`没有可用的审查模型（${detail}）。自动选择会跟随本会话模型；也可以在「设置 → 交付前审查」里手动选模型。`);
 		}
 
-		const files = [...gate.dirty].slice(0, MAX_PROMPT_FILES).map((file) => file.replaceAll('\\', '/'));
+		const selected = [...gate.dirty].slice(0, MAX_PROMPT_FILES);
+		const files = selected.map((file) => file.replaceAll('\\', '/'));
+		if (gate.dirty.size > selected.length) {
+			pushLog(`本轮只送审 ${selected.length} 个文件，还有 ${gate.dirty.size - selected.length} 个留到下一轮`);
+		}
 		const reviewId = `rg-${round}-${Math.random().toString(36).slice(2, 7)}`;
-		const reviewedDirty = new Set(gate.dirty);
+		// 只有真正进了提示词的文件才算「审过」，剩下的留在 dirty 里等下一轮，
+		// 否则超过 MAX_PROMPT_FILES 的部分会被静默标成已审、永远没人看。
+		const reviewedDirty = new Set(selected);
 		const controller = new AbortController();
 		inflight.set(gate.rootSessionId, { controller, reviewId });
 		gate.phase = 'reviewing';
@@ -821,6 +992,22 @@ function createEngine(ctx) {
 					findings.push(item);
 				}
 			}
+			// 复审要核对上一轮：报告里没提到的旧问题不能当成已修 —— 小模型漏条很常见，
+			// 漏一条就等于悄悄放行一条没修的问题。
+			if (isRecheck && gate.findings.length > 0) {
+				const mentioned = new Set();
+				for (const item of findings) {
+					if (item.id) mentioned.add(String(item.id));
+					if (item.previous) mentioned.add(String(item.previous));
+				}
+				for (const old of gate.findings) {
+					if (old.status === 'fixed' || mentioned.has(String(old.id))) continue;
+					// 每轮都没提到时不能反复前缀，否则设置页那条 detail 会越长越长。
+					const prefix = '复审报告未提及该条，按未修处理。';
+					const detail = old.detail?.startsWith(prefix) ? old.detail : `${prefix}${old.detail ?? ''}`.trim();
+					findings.push({ ...old, status: 'unverified', detail });
+				}
+			}
 			const counts = countOpen(findings);
 			// 解析失败绝不放行：宁可把这一轮标成 unparsed 让人去看原文，也不能把一份
 			// 满是 P0 的报告当成「通过」。
@@ -831,6 +1018,21 @@ function createEngine(ctx) {
 				verdict = counts.P0 + counts.P1 > 0 ? 'fail' : verdict === 'pass' ? 'pass' : 'fail';
 			} else if (verdict === 'unknown') {
 				verdict = 'pass';
+			}
+			// 团队模式下「一份说 pass、另一份没给结论」不等于通过：每一份报告都要能解析。
+			if (parsedCount > 0 && parsedCount < results.length) {
+				pushLog(`本轮 ${results.length} 名审查员里只有 ${parsedCount} 份给出可解析结论，按不可解析处理`);
+				verdict = 'unparsed';
+			}
+			// 没有输出 ≠ 没有问题。
+			if (verdict === 'empty') {
+				pushLog('审查员没有返回任何文本，按不可解析处理（不放行）');
+				verdict = 'unparsed';
+			}
+			// 报告自己说 fail、却一条 findings 都没给：不能因为计数为 0 就放行。
+			if (verdict === 'fail' && findings.length === 0) {
+				pushLog('报告 verdict=fail 但 findings 为空，按不可解析处理（不放行）');
+				verdict = 'unparsed';
 			}
 			if (verdict === 'unparsed') {
 				pushLog(`第 ${round} 轮报告无法解析成结论（原文 ${reports.map((report) => report.length).join('/')} 字符），已阻止放行`);
@@ -870,8 +1072,6 @@ function createEngine(ctx) {
 				reports: [],
 				at: startedAt,
 			});
-			gate.phase = 'failed';
-			pushLog(`第 ${round} 轮失败：${message}`);
 		} finally {
 			for (const activation of activations) {
 				try {
@@ -882,6 +1082,27 @@ function createEngine(ctx) {
 			}
 			inflight.delete(gate.rootSessionId);
 			touch(gate);
+		}
+	};
+
+	/**
+	 * 同一闸门同一时刻只允许一轮派遣。
+	 * 检查与登记之间不能有 await —— 否则两次并发 idle / 两次「立即审查」都会通过检查，
+	 * 派出两份同样的审查。`pending` 是同步集合，先把位置占住再去做异步的模型解析。
+	 */
+	const pending = new Set();
+	const dispatch = async (gate, options = {}) => {
+		const id = gate.rootSessionId;
+		if (pending.has(id)) return;
+		pending.add(id);
+		if (gate.recheckTimer !== undefined) {
+			clearTimeout(gate.recheckTimer);
+			gate.recheckTimer = undefined;
+		}
+		try {
+			await runReview(gate, options);
+		} finally {
+			pending.delete(id);
 		}
 	};
 
@@ -903,8 +1124,17 @@ function createEngine(ctx) {
 	const onToolExecuted = (exec) => {
 		const info = readToolExecution(exec);
 		if (!info) return;
-		if (!WRITE_TOOLS.has(info.name)) return;
+		if (!isWriteTool(info.name)) return;
 		const files = extractPaths(info.input);
+		// 写得进去、却抠不出路径 = 闸门看不见这次改动。宁可吵一句，也不要静默漏审。
+		if (files.length === 0) {
+			const key = `${info.name}`;
+			if (!warnedTools.has(key)) {
+				warnedTools.add(key);
+				pushLog(`工具 ${info.name} 是写文件的，但没解析出文件路径（本批次不计入审查）`);
+			}
+			return;
+		}
 		noteWrite(info.sessionId, files);
 	};
 
@@ -941,13 +1171,27 @@ function createEngine(ctx) {
 
 		if (gate.phase === 'awaiting-fix') {
 			if (!prefs.autoRecheck) return;
-			if (now() - gate.lastReviewAt < RECHECK_COOLDOWN_MS) return;
 			if (gate.dirty.size === 0) return; // 没改就重审会得到一模一样的报告，没有意义。
+			const wait = RECHECK_COOLDOWN_MS - (now() - gate.lastReviewAt);
+			if (wait > 0) {
+				// 冷却期里的空闲不能直接丢掉：主 agent 可能刚改完就空闲，等下一次会话事件
+				// 可能要很久，闸门会一直停在「待修改」。登记一次补发即可。
+				clearTimeout(gate.recheckTimer);
+				gate.recheckTimer = setTimeout(() => {
+					gate.recheckTimer = undefined;
+					maybeDispatch(gate);
+				}, wait + 20);
+				pushLog(`复审冷却中，${Math.ceil(wait / 1000)} 秒后自动复审`);
+				return;
+			}
 			pushLog('主 agent 已修改，开始复审');
 			maybeDispatch(gate);
 			return;
 		}
-		if (gate.phase === 'idle' || gate.phase === 'passed' || gate.phase === 'blocked' || gate.phase === 'failed') {
+		// 轮次用尽的闸门只接受手动「立即审查」，不再自动派 —— 否则改一行就多审一轮，
+		// 永远突破 maxRounds 也永远停不下来。
+		if (gate.phase === 'blocked') return;
+		if (gate.phase === 'idle' || gate.phase === 'passed' || gate.phase === 'failed') {
 			if (gate.dirty.size === 0) return;
 			// 触发只看两件事：① 主 agent 这一轮已经结束（上面 status === 'idle'）；
 			// ② 本轮有还没审过的改动。代码是谁写的（主 agent 自己、还是它派的子 agent）
@@ -978,6 +1222,7 @@ function createEngine(ctx) {
 				maxRounds: prefs.maxRounds,
 				autoRecheck: prefs.autoRecheck,
 				triggerScope: prefs.triggerScope,
+				reviewScope: prefs.reviewScope,
 				promptChars: prefs.prompt.length,
 			},
 			inflight: [...inflight.keys()],
@@ -1011,7 +1256,7 @@ function createEngine(ctx) {
 					error: record.error,
 					durationMs: record.durationMs,
 					findings: record.findings,
-					reports: record.reports?.map((text) => text.slice(0, 20000)),
+					reportChars: record.reports?.map((text) => text.length) ?? [],
 				})),
 			})),
 		};
@@ -1042,6 +1287,7 @@ function createEngine(ctx) {
 					prompt: prefs.prompt,
 					autoRecheck: prefs.autoRecheck,
 					triggerScope: prefs.triggerScope,
+					reviewScope: prefs.reviewScope,
 				},
 				defaults: { ...DEFAULTS },
 				catalog: await loadCatalog(),
@@ -1055,6 +1301,7 @@ function createEngine(ctx) {
 		if (patch.team !== undefined) next.team = Boolean(patch.team);
 		if (patch.autoRecheck !== undefined) next.autoRecheck = Boolean(patch.autoRecheck);
 		if (patch.triggerScope !== undefined) next.triggerScope = parseTriggerScope(patch.triggerScope);
+		if (patch.reviewScope !== undefined) next.reviewScope = parseReviewScope(patch.reviewScope);
 		if (patch.provider !== undefined) next.provider = String(patch.provider ?? '').trim().slice(0, 120);
 		if (patch.model !== undefined) next.model = String(patch.model ?? '').trim().slice(0, 160);
 		if (patch.reasoningEffort !== undefined) next.reasoningEffort = String(patch.reasoningEffort ?? '').trim().slice(0, 60);
@@ -1091,6 +1338,7 @@ function createEngine(ctx) {
 				prompt: prefs.prompt,
 				autoRecheck: prefs.autoRecheck,
 				triggerScope: prefs.triggerScope,
+				reviewScope: prefs.reviewScope,
 			},
 			catalog: await loadCatalog(),
 		});
@@ -1112,6 +1360,26 @@ function createEngine(ctx) {
 		}
 		maybeDispatch(gate, { force: true });
 		return Response.json({ ok: true, rootSessionId: gate.rootSessionId });
+	};
+
+	/**
+	 * 按需取某一轮的报告原文。
+	 * 报告全文不进 `state`：设置页 2 秒、头部 1.5 秒各轮询一次，把几十份两万字的报告
+	 * 塞进每次响应会白烧带宽（最坏每次约 3MB），而 UI 平时并不读它。
+	 */
+	const handleReport = async (request) => {
+		const url = new URL(request.url);
+		const sessionId = String(url.searchParams.get('sessionId') ?? '');
+		const reviewId = String(url.searchParams.get('id') ?? '');
+		if (!reviewId) return Response.json({ ok: false, error: '缺少 id。' }, { status: 400 });
+		const all = sessionId
+			? [...gates.values()].filter((gate) => gate.rootSessionId === rootOf(sessionId))
+			: [...gates.values()];
+		for (const gate of all) {
+			const record = gate.records.find((row) => row.id === reviewId);
+			if (record) return Response.json({ ok: true, id: reviewId, round: record.round, reports: record.reports ?? [] });
+		}
+		return Response.json({ ok: false, error: '找不到这一轮报告。' }, { status: 404 });
 	};
 
 	const handleAbort = async (request) => {
@@ -1158,12 +1426,16 @@ function createEngine(ctx) {
 		},
 		handleRun,
 		handleAbort,
+		handleReport,
 		handleEfforts,
 		onToolExecuted,
 		onSubagentStart,
 		onSubagentEnd,
 		onAgentStatus,
 		dispose: () => {
+			for (const gate of gates.values()) {
+				if (gate.recheckTimer !== undefined) clearTimeout(gate.recheckTimer);
+			}
 			for (const entry of inflight.values()) {
 				try {
 					entry.controller.abort(new Error('插件卸载'));
@@ -1240,6 +1512,17 @@ export function apply(ctx) {
 				fetch: (request) => engine.handleAbort(request),
 			}),
 		'dsh-review-gate: abort route',
+	);
+
+	ctx.effect(
+		() =>
+			ctx.connection.fetch.register({
+				path: REPORT_PATH,
+				methods: ['GET'],
+				requestBody: 'buffered',
+				fetch: (request) => engine.handleReport(request),
+			}),
+		'dsh-review-gate: report route',
 	);
 
 	ctx.effect(

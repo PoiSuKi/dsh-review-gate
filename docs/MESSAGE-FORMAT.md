@@ -83,7 +83,9 @@
     "records": [ { "id": "rg-1-a3f9k", "round": 1, "at": 1765000000000, "team": false,
                    "phase": "done", "files": ["user-store.js"], "counts": {"P0":1,"P1":2,"P2":3},
                    "verdict": "fail", "stopReason": "completed", "durationMs": 41234,
-                   "findings": [], "reports": ["<原文，截断 20000 字符>"] } ]
+                   "findings": [], "reportChars": [4123] } ]
+
+> 报告全文不在 `state` 里，需要时用 `GET /api/review-gate/report?id=<reviewId>&sessionId=<id>` 单独取；设置页与头部浮层的「历史轮次」里每条带「查看原文」按钮，点开才请求。
   }]
 }
 ```
@@ -97,3 +99,14 @@
 - `GET /api/review-gate/settings` / `POST` `{ patch }` → 读写设置（与设置页同一份）
 - `GET /api/review-gate/catalog` → `llm.listProviders` + `listModels` 的目录
 - `GET /api/review-gate/efforts?provider=&model=` → 该模型的推理等级
+- `GET /api/review-gate/report?id=<reviewId>&sessionId=<id>` → 该轮报告全文
+
+> `state` 里每条 record 只带 `reportChars`（报告长度），不返回全文：设置页与头部入口合计每 1.5–2 秒轮询一次，把几十份两万字报告塞进每次响应会白烧带宽。要看原文用上面的 `report` 路由。
+
+## 4. 结论解析与放行的硬规则
+
+1. 只认报告**最后一个** ```` ```json ```` 块；它必须是对象、必须含 `findings` 或 `verdict`，数组不算结论。
+2. 最后一个块解析失败 → 走正文兜底（括号配平找裸 JSON）；再失败即 `unparsed`，整轮记 `failed`，**绝不放行**。
+3. 审查员没有任何文本 → `unparsed`（"没有输出"不是"没有问题"）。
+4. 团队协作（×3）时要求**每一份**报告都可解析，只有部分成功即 `unparsed`。
+5. 复审轮：上一轮 `status !== "fixed"` 且本轮报告未提及的条目，补记为 `status: "unverified"` 并计入阻断。

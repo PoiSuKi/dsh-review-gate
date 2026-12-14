@@ -213,6 +213,51 @@ window.__ModuleLoader__.load({
 			);
 		}
 
+		function ReportPeek({ record, rootSessionId }) {
+			const [state, setState] = React.useState('idle');
+			const [text, setText] = React.useState('');
+			const chars = Array.isArray(record?.reportChars) ? record.reportChars : [];
+			if (chars.length === 0) return null;
+			const load = async () => {
+				if (state !== 'idle') return;
+				setState('loading');
+				try {
+					const query = `id=${encodeURIComponent(record?.id ?? '')}&sessionId=${encodeURIComponent(rootSessionId ?? '')}`;
+					const response = await fetch(`/api/review-gate/report?${query}`, { credentials: 'same-origin', cache: 'no-store' });
+					const data = await response.json();
+					const joined = Array.isArray(data?.reports) ? data.reports.join('\n\n────────\n\n') : '';
+					setText(joined || '（这一轮没有留下原文）');
+					setState('done');
+				} catch (error) {
+					setText(`取原文失败：${error?.message ?? error}`);
+					setState('done');
+				}
+			};
+			return h(
+				'details',
+				{ onToggle: (event) => { if (event.currentTarget?.open) void load(); } },
+				h('summary', { style: { fontSize: 12, opacity: 0.7, cursor: 'pointer' } }, `查看原文（${chars.join(' / ')} 字符）`),
+				h(
+					'pre',
+					{
+						style: {
+							margin: '6px 0 0',
+							padding: 8,
+							fontSize: 12,
+							lineHeight: 1.55,
+							whiteSpace: 'pre-wrap',
+							wordBreak: 'break-word',
+							maxHeight: 300,
+							overflow: 'auto',
+							background: 'rgba(127,127,127,.08)',
+							borderRadius: 6,
+						},
+					},
+					state === 'loading' ? '加载中…' : text,
+				),
+			);
+		}
+
 		function GateCard({ gate, onRun, onAbort, running }) {
 			const records = Array.isArray(gate?.records) ? gate.records : [];
 			return h(
@@ -271,7 +316,9 @@ window.__ModuleLoader__.load({
 									),
 									record.error ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, record.error) : null,
 									h(Findings, { findings: record.findings }),
+									h(ReportPeek, { record, rootSessionId: gate?.rootSessionId }),
 								),
+
 							),
 					)
 					: null,
@@ -582,6 +629,30 @@ window.__ModuleLoader__.load({
 							h('option', { key: 'any', value: 'any' }, '本轮结束有未审改动就审（谁写的都审）'),
 							h('option', { key: 'subagent', value: 'subagent' }, '只审子 agent 写的代码'),
 						),
+					),
+					h(
+						'div',
+						{ style: row },
+						h('span', { style: labelStyle }, '审查范围'),
+						h(
+							'select',
+							{
+								style: inputStyle,
+								value: values.reviewScope ?? 'code',
+								disabled: busy,
+								onChange: (event) => {
+									void save({ reviewScope: event.target.value }, '审查范围已保存');
+								},
+							},
+							h('option', { key: 'code', value: 'code' }, '只审代码（推荐，默认）'),
+							h('option', { key: 'all', value: 'all' }, '本轮所有写文件都审'),
+						),
+					),
+					h(
+						'div',
+						{ style: muted },
+						'「只审代码」覆盖前端、后端、脚本与配置等近乎所有语言和扩展名（.ts/.py/.go/.java/.rs/.sql/Dockerfile…）；' +
+							'README、Word/PDF、表格、图片、设计稿这类写文件不会触发审查。改成「全部」就按字面意思，本轮写过什么都审。',
 					),
 					h(
 						'div',

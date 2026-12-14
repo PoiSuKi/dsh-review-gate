@@ -26,31 +26,56 @@ dsh-review-gate/                 ← 仓库根（同时就是插件包根）
 
 仓库里**不含**运行时产物：`review-gate.journal.jsonl`（流水账，装好后生成在 profile 的包目录下）和 `dsh-review-gate-*.tgz`（`npm pack` 产物，走 Releases 下载）。
 
-宿主里落地的位置（本机已安装）：
-
-| 文件 | 作用 |
-| --- | --- |
-| `C:\Users\75333\.dsh\profiles\desktop\package.json` | 依赖 `"dsh-review-gate": "file:D:/DSH WORK/dsh-review-gate/dsh-review-gate-0.1.3.tgz"`，`dsh.profile.bundles` 末尾追加 `dsh-review-gate` |
-| `…\profiles\desktop\node_modules\dsh-review-gate` | 包实体（源码目录的 Junction / 安装包副本） |
-| `…\.dsh\logs\desktop-next.log` | 加载日志：`Plugin enable dsh-review-gate: applied` |
-
 ## 2. 安装
 
-### 2.1 本机（已装好，无需再操作）
+### 2.1 通过 DSH 插件市场来源安装（推荐）
+
+仓库根目录的 `market-index.json` 是一份标准来源清单，登记了本插件的包名、版本、git 源与 commit。把它登记成市场来源，之后升级只要「刷新目录 → 更新」。
+
+1. 打开 **设置 → 插件市场**，点 **「添加标准来源」**；
+2. 在 **「来源清单 URL」** 里粘贴下面任意一条：
+
+   ```
+   https://raw.githubusercontent.com/PoiSuKi/dsh-review-gate/main/market-index.json
+   ```
+
+   访问 `raw.githubusercontent.com` 不通时用 jsDelivr 镜像：
+
+   ```
+   https://cdn.jsdelivr.net/gh/PoiSuKi/dsh-review-gate@main/market-index.json
+   ```
+
+3. 点 **「添加来源」**，在市场顶部的来源选择器里选中刚加的这条，再 **刷新目录**；
+4. 目录里出现 **「dsh-review-gate · 交付前独立审查闸门的插件包」**，点安装；
+5. 装完进 **设置 → 插件** 确认 `dsh-review-gate` 已启用，然后 **完全退出 DSH 再启动**（不是只关窗口）。
+
+> 来源清单只描述「包名 + 版本 + git 源 + commit」，不含脚本、安装命令与鉴权材料，加来源本身不会安装任何东西；安装动作仍由宿主内置的 `plugin_manager` 执行，来源只提供目录。清单按 commit 取归档，因此这台机器需要能访问 `github.com`。
+>
+> 不想暴露外网也可以：把 `market-index.json` 里的 `source.url` 换成内网 git 镜像、`commit` 换成对应提交，再把这个 JSON 放到任意可访问的 HTTPS 地址即可。
+
+刷新页面后应该看到：设置侧栏多出「交付前审查」一页；会话头部 `对话 / 轨迹 / 上下文` 标签行右侧多出「审查」胶囊。
+
+### 2.2 用离线安装包（没有外网 / 不想加来源）
 
 ```powershell
 # 宿主内置的插件管理器（GUI 里「插件」页同一个通道）
-plugin_manager install_bundle  target="D:\DSH WORK\dsh-review-gate\dsh-review-gate-0.1.3.tgz"
-# → {stage:"enable", enabled:true, application:"applied", bundle:"dsh-review-gate", version:"0.1.3"}
+plugin_manager install_bundle  target="<解压目录>\dsh-review-gate-0.1.6.tgz"
+# → {stage:"enable", enabled:true, application:"applied", bundle:"dsh-review-gate", version:"0.1.6"}
 ```
 
-装完刷新页面即可：设置侧栏出现「交付前审查」，会话头部的 `对话 / 轨迹 / 上下文` 标签行右侧出现「审查」胶囊。
+**装完先看一眼是不是 Junction**：`<profile>\node_modules\dsh-review-gate` 若 `LinkType=Junction`（指回你的解压目录），说明这是链接安装，删源码目录插件就没了。换成真副本：
 
-### 2.2 换一台机器 / 分发给别人
+```powershell
+plugin_manager remove_bundle   target="dsh-review-gate"
+plugin_manager install_bundle  target="<解压目录>\dsh-review-gate-0.1.6.tgz"
+# 复核：LinkType 应为空，index.js 与包内一致
+```
 
-1. 把 `dsh-review-gate-0.1.3.tgz`（或整个 `dsh-review-gate` 目录打成的 zip）拷过去；
-2. 在那台机器的 Harness 里执行同一条 `install_bundle`（target 指到文件或目录）；
-3. 或者手工两步：把包解到 `<profile>\node_modules\dsh-review-gate`，在 `<profile>\package.json` 的 `dependencies` 加 `"dsh-review-gate": "file:…"`、`dsh.profile.bundles` 加 `"dsh-review-gate"`，重启 Harness。
+### 2.3 手工安装（完全离线）
+
+1. 把包解到 `<profile>\node_modules\dsh-review-gate`（`<profile>` 一般是 `%USERPROFILE%\.dsh\profiles\desktop`）；
+2. 编辑 `<profile>\package.json`：`dependencies` 加 `"dsh-review-gate": "file:<tgz 绝对路径>"`，`dsh.profile.bundles` 数组末尾加 `"dsh-review-gate"`；
+3. 完全退出 Harness 再启动。
 
 > 依赖：只用到 `@deepseek-ai/schemastery`（由宿主 profile 提供）。`engines.dsh >= 0.1.0`，Node ≥ 22。
 
@@ -70,6 +95,19 @@ plugin_manager install_bundle  target="D:\DSH WORK\dsh-review-gate\dsh-review-ga
 | `prompt` | string ≤ 24000 | `DEFAULT_PROMPT` | 审查提示词模板，开箱即用的完整提示词已预填（7 个维度 + 分级标准 + 输出契约）。 |
 | `autoRecheck` | boolean | `true` | 主 agent 改完、本轮结束时是否自动复审。关掉就只能手动点「立即审查」。 |
 | `triggerScope` | string | `"any"` | 触发范围。`any`＝本轮结束时有未审改动就审，**不看代码是谁写的**；`subagent`＝只有改动来自子 agent 才开闸（旧行为）。 |
+| `reviewScope` | string | `"code"` | 审查范围。`code`＝只审代码文件（前端/后端/脚本/配置等近乎所有语言与扩展名，见下表）；`all`＝本轮写过的所有文件都审。**写 README、Word/PDF、表格、图片不触发审查。** |
+
+「只审代码」只看**文件名**（`isCodeFile()`），不看目录 —— 所以 `src/README.md` 不算代码，`docs/api.ts` 算：
+
+| 类别 | 覆盖的扩展名 / 文件名 |
+| --- | --- |
+| 前端 | `.js .mjs .cjs .jsx .ts .mts .cts .tsx .vue .svelte .astro .html .css .scss .sass .less .styl .pug .ejs .hbs .twig .erb` |
+| 后端 / 系统 / 移动 | `.py .rb .php .java .kt .kts .scala .groovy .go .rs .c .h .cc .cpp .hpp .cs .fs .vb .swift .m .mm .dart .lua .pl .r .jl .ex .erl .hs .clj .sol .zig .nim .asm .s` |
+| 脚本 | `.sh .bash .zsh .fish .ps1 .psm1 .bat .cmd .awk .tcl .vbs` |
+| 配置 / 数据 / 基础设施 | `.json .yml .yaml .toml .ini .cfg .conf .properties .env .xml .plist .tf .tfvars .hcl .nix .gradle .cmake .sql .graphql .proto .thrift` |
+| 无扩展名 | `Dockerfile Makefile CMakeLists.txt Gemfile Podfile Vagrantfile Jenkinsfile Procfile Justfile .gitignore .dockerignore .editorconfig .npmrc .env .env.* package.json tsconfig.json requirements.txt pyproject.toml go.mod Cargo.toml pnpm-lock.yaml` |
+
+**不审**：`.md .txt .rst .docx .doc .pdf .pptx .xlsx .csv`、图片、音视频、压缩包、设计稿。一批写入里没有代码文件时整批跳过，日志会留一行 `跳过 N 个非代码文件（当前是「只审代码」…）`。
 
 页面上还有「填入默认提示词 / 恢复默认并保存 / 保存提示词」三个按钮，以及一个**实时刷新的审查进度区**（每 2 秒）：每个闸门的阶段徽标、第几轮、P0/P1/P2 计数、审查范围、逐条问题与建议、历史轮次可展开、插件事件日志。
 
@@ -174,11 +212,33 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.3（当前交付版）
+### 0.1.6（当前交付版）
+
+- **结论解析不再"回退"**：只认最后一个 ```json 围栏块，且必须含 `findings` / `verdict`、不能是数组。此前最后一个块有尾逗号时，解析器会往前找到复审提示里回显的旧问题数组，把一份 `fail` 报告判成 `passed`（P1-4）。
+- **空输出 / 半份报告一律不放行**：审查员没有任何文本、或团队模式里只有部分人给出可解析结论时，判定为 `unparsed`（P1-5）；`textOf()` 也接受字符串形态的 `output`。
+- **失败不消耗改动、不推进轮次**：超时、中止、被截断、报告不可解析时，`dirty` 与上一轮 `findings` / `counts` / `round` 全部保留，主 agent 下次空闲自动重试（P1-6）。
+- **复审要核对上一轮**：报告里没提到的旧问题不再当作已修，补一条 `status:"unverified"` 计入阻断（P2-11）。
+- **派遣去重**：`pending` 同步占位，堵住「检查通过 → 解析模型期间又来一次 idle / 点击」导致的重复派遣（P2-3）。
+- **`blocked` 停止自动复审**：轮次用尽后只有手动「立即审查」能再派，改一行就多审一轮的问题消失（P2-4）。
+- **`cwd` 真正写入提示词**：从主会话 Agent 上取，行号契约「相对 cwd」才有意义（P2-8）。
+- **`blockOn` 可清空**：三个等级全取消后保存为空集合，不再被悄悄改回 `P0,P1`（P2-9）。
+- **复审冷却期补发**：冷却期内的 idle 登记一次性定时器补发，主 agent 刚改完就空闲也能立刻复审（P2-10）。
+- **状态轮询瘦身**：`/api/review-gate/state` 不再携带报告全文（最坏每次约 3MB），改为 `reportChars`；需要原文时按需 `GET /api/review-gate/report?id=<reviewId>`（P2-12）。
+- 超过 40 个文件时只把前 40 个标成已审，其余留到下一轮并记日志（P2-6）；`write` 的正文不再当补丁扫描，避免幽灵路径（P2-7）；派遣异常时不再清空上一轮问题清单（P2-5）。
+- 探针补 8 条回归断言（`_probe/scope-check.test.js`），`stripBom` 的 UTF-16 分支改为按字节判断（P2-13 / P2-14）。
+
+### 0.1.5
+
+- **新增设置项 `reviewScope`（默认 `code`）**：只审代码时，写 README / Word / 表格 / 图片不再惊动审查员；代码白名单覆盖前端、后端、系统、脚本、配置等近乎所有语言与扩展名（`CODE_EXTENSIONS` / `CODE_BARE_NAMES` / `isCodeFile()`，判定只看文件名）。改成 `all` 就回到「本轮写过什么都审」。
+- 设置页「触发条件」卡片增加 **审查范围** 下拉；跳过非代码文件时日志留痕，避免"为什么这次没审"的疑问。
+- 修复 `apply_patch` 的写入不被识别：补丁参数是整段文本（`*** Update File: …`），没有 `file_path` 字段，此前这类改动完全进不了闸门。
+- 仓库新增 `market-index.json`（DSH 插件市场标准来源清单），README 补「设置 → 插件市场 → 添加标准来源」的完整安装步骤；删除本机路径相关的安装说明。
+
+### 0.1.4
 
 - **触发条件与"谁写的代码"解耦**：去掉「只有子 agent 写入才开闸」的隐含前提。现在判定只有两条——① 主 agent 这一轮结束（根会话转 `idle`）；② 本轮有未审改动。主 agent 亲手写的代码同样在交付前被审。新增设置项 `triggerScope`（`any` 默认 / `subagent` 旧行为），`fromSubagent` 降级为日志字段。
 - 设置页新增「触发条件」卡片；`INSTALL.md`、`docs/ACCEPTANCE.md`、`README.md` 同步改写触发说明。
-- 本机实测（主 agent 亲手写、未派任何子 agent）：`idle fromSubagent:false dirty:1` → 派遣第 1 轮 `P0=1 P1=2 P2=3`；修完 → 第 2 轮 `passed P0=0 P1=0 P2=4`。
+- 实测（主 agent 亲手写、未派任何子 agent）：`idle fromSubagent:false dirty:1` → 派遣第 1 轮 `P0=1 P1=2 P2=3`；修完 → 第 2 轮 `passed P0=0 P1=0 P2=4`。
 
 ### 0.1.2
 
@@ -196,13 +256,13 @@ const activation = await ctx.get('subagents').startActivation({
 
 - 首个可用版本：`tools/post-execute` 记录写文件、`agent/status` 在主 agent 空闲时派遣、`subagents.startActivation({ provider:'spawn', delivery:'parent' })` 独立上下文审查、P0/P1/P2 分级、问题回传主 agent、修改后自动复审、`settings.section` 整页设置 + 会话头部进度入口、`/api/review-gate/state` 状态接口、`review-gate.journal.jsonl` 无鉴权排障流水账。
 
-### 端到端实测（本机，2026-12-14）
+### 端到端实测（desktop profile，2026-12-14）
 
 1. 派子 agent 写 `_probe/gate-demo/parse-verify.js`（39 行，4 处植入缺陷）→ 本轮结束自动派遣（`ollama/glm-5.4 · high（自动：跟随本会话模型）`）。
 2. 第 1 轮：`04:45:05 第 1 轮完成：awaiting-fix（P0=2 P1=2 P2=2）`；报告命中的正是植入的 SQL 拼接、`eval`、`attachDb` 未导出、密钥明文落盘、`loadJson` 任意路径、无测试。
 3. 按清单修完（含新增 7 个 `node:test` 用例，7/7 通过）→ 本轮结束自动复审。
 4. 第 2 轮：`04:53:05 第 2 轮完成：passed（P0=0 P1=0 P2=1）`，旧 6 条全部 `status:"fixed"` 并附核对依据，仅剩 1 条 P2（测试里 `try/finally` 的位置）。
 
-第二轮回归（0.1.3，主 agent 自己写 `_probe/gate-demo/main-written.js`，未派子 agent）：`05:16:28 idle fromSubagent:false dirty:1` → `第 1 轮派遣` → `05:17:46 awaiting-fix（P0=1 P1=2 P2=3）` → 手工修完并补 7 个用例 → `05:19:54 主 agent 已修改，开始复审` → `05:22:08 passed（P0=0 P1=0 P2=4）`，5 条旧问题逐条给出 `fixed` 与核对依据。
+第二轮回归（0.1.4，主 agent 自己写 `_probe/gate-demo/main-written.js`，未派子 agent）：`05:16:28 idle fromSubagent:false dirty:1` → `第 1 轮派遣` → `05:17:46 awaiting-fix（P0=1 P1=2 P2=3）` → 手工修完并补 7 个用例 → `05:19:54 主 agent 已修改，开始复审` → `05:22:08 passed（P0=0 P1=0 P2=4）`，5 条旧问题逐条给出 `fixed` 与核对依据。
 
 流水账在 `review-gate.journal.jsonl`（安装后位于 profile 的 `node_modules/dsh-review-gate/` 下），同一批记录也能在 `GET /api/review-gate/state` 里看到。

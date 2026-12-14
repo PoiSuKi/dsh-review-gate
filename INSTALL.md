@@ -1,4 +1,4 @@
-# 安装教程 · dsh-review-gate 0.1.3（在另一台 DSH 上部署）
+# 安装教程 · dsh-review-gate 0.1.6（在另一台 DSH 上部署）
 
 本文只讲"怎么在另一台机器上装好并验证"。设计、消息格式、验收对照见 `README.md`、`docs/MESSAGE-FORMAT.md`、`docs/ACCEPTANCE.md`。
 
@@ -22,10 +22,10 @@ profile 路径（下文用 `<PROFILE>` 代指）：
 
 ## 1. 拿到安装包
 
-`dsh-review-gate-0.1.3.zip` 里有：
+`dsh-review-gate-0.1.6.zip` 里有：
 
 ```
-dsh-review-gate-0.1.3.tgz     ← 真正的安装包（npm pack 产物，10 个文件）
+dsh-review-gate-0.1.6.tgz     ← 真正的安装包（npm pack 产物，10 个文件）
 README.md                     ← 功能、设计、设置项、触发条件、验收对照
 INSTALL.md                    ← 本文
 docs/ACCEPTANCE.md
@@ -43,7 +43,7 @@ DSH 自带 `plugin_manager`（GUI「插件」页用的是同一条通道），�
 **A-1 在 DSH 会话里让 agent 执行一条工具调用：**
 
 ```
-plugin_manager install_bundle  target="D:\plugins\dsh-review-gate-0.1.3.tgz"
+plugin_manager install_bundle  target="D:\plugins\dsh-review-gate-0.1.6.tgz"
 ```
 
 把 target 换成你解压后的实际路径（macOS/Linux 用 `/Users/you/plugins/...`）。
@@ -52,7 +52,7 @@ plugin_manager install_bundle  target="D:\plugins\dsh-review-gate-0.1.3.tgz"
 
 ```json
 {"stage":"enable","enabled":true,"changed":true,"application":"applied",
- "bundle":"dsh-review-gate","version":"0.1.3","warnings":[]}
+ "bundle":"dsh-review-gate","version":"0.1.6","warnings":[]}
 ```
 
 `application: "applied"` 表示**不需要重启**，热生效。
@@ -61,13 +61,13 @@ plugin_manager install_bundle  target="D:\plugins\dsh-review-gate-0.1.3.tgz"
 
 **A-3 刷新浏览器页面**（F5），然后在设置侧栏找到「交付前审查」。
 
-**A-4 如果你更想点界面：** GUI → 插件（Plugins）→ 安装/从文件安装 → 选 `dsh-review-gate-0.1.3.tgz`。不同版本这页的文案略有差别，效果与 A-1 等价。
+**A-4 如果你更想点界面：** GUI → 插件（Plugins）→ 安装/从文件安装 → 选 `dsh-review-gate-0.1.6.tgz`。不同版本这页的文案略有差别，效果与 A-1 等价。
 
 ---
 
 ## 3. 方式 B：手工部署（没有插件管理器 / 想完全离线）
 
-1. 解压 `dsh-review-gate-0.1.3.tgz`（就是个 tar.gz），把里面的 `package/` 目录整份拷成：
+1. 解压 `dsh-review-gate-0.1.6.tgz`（就是个 tar.gz），把里面的 `package/` 目录整份拷成：
 
    ```
    <PROFILE>\node_modules\dsh-review-gate\
@@ -79,14 +79,14 @@ plugin_manager install_bundle  target="D:\plugins\dsh-review-gate-0.1.3.tgz"
    └── icon.svg
    ```
 
-   Windows 上 `tar -xzf dsh-review-gate-0.1.3.tgz`（Win10+ 自带 tar），或 7-Zip 解两遍。
+   Windows 上 `tar -xzf dsh-review-gate-0.1.6.tgz`（Win10+ 自带 tar），或 7-Zip 解两遍。
 
 2. 编辑 `<PROFILE>\package.json`，加两处：
 
    ```jsonc
    {
      "dependencies": {
-       "dsh-review-gate": "file:D:/plugins/dsh-review-gate-0.1.3.tgz"   // 或 "link:D:/.../dsh-review-gate"
+       "dsh-review-gate": "file:D:/plugins/dsh-review-gate-0.1.6.tgz"   // 或 "link:D:/.../dsh-review-gate"
      },
      "dsh": {
        "profile": {
@@ -161,7 +161,7 @@ plugin_manager remove_bundle target="dsh-review-gate"
 | --- | --- |
 | 设置侧栏没有「交付前审查」，头部也没有胶囊 | client 半边没加载。刷新页面；确认日志里没有 `dsh-review-gate` 的报错；确认 `package.json` 里 `dsh.client.inject` 的两个包（`@deepseek-ai/dsh-client-ui-conversation`、`@deepseek-ai/dsh-client-locale`）在你这个版本里存在 |
 | 设置页能开但保存失败，提示"请重启 Harness 后重试" | 报错原文是 `No configurable plugin entry`：插件行是刚加进程的，设置服务还没为它建可写配置 → 完全退出重启一次即可 |
-| 保存失败提示"插件配置没有声明可写字段" | 装的是旧版/改坏的包（`Config` 字段必须带 `.volatile()`）→ 重装 0.1.3 |
+| 保存失败提示"插件配置没有声明可写字段" | 装的是旧版/改坏的包（`Config` 字段必须带 `.volatile()`）→ 重装 0.1.6 |
 | 一轮结束但没触发审查 | 看 `review-gate.journal.jsonl`：没有 `idle` 行 = 事件没进来；`enabled:false` = 总开关关了；`dirty:0` = 本轮没有写文件；`triggerScope:"subagent"` 且 `fromSubagent:false` = 这批改动是主 agent 自己写的，当前设置下不自动开闸（手动「立即审查」可强制） |
 | 审查失败，浮层里 `lastError` 写着"没有可用的审查模型" | 设置 →「交付前审查」里没选模型，且模型目录为空 → 先配一个可用供应商 |
 | `lastError` 写着"宿主并发已满（不抢占其他 agent 的资源）" | 插件始终给主 agent 留一个并发空位；等主 agent 空下来，或减少同时跑的 agent |
