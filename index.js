@@ -2462,9 +2462,13 @@ function createEngine(ctx) {
 					line: item.line,
 					title: item.title,
 					detail: typeof item.detail === 'string' ? item.detail.slice(0, 600) : undefined,
+					// 截断位必须由服务端给：客户端拿到的已经是切过的字符串，按长度反推永远只能靠猜
+					// （历史轮次截 300、实时清单截 600、suggestion 两处都截 300，一个阈值不可能都对，第 27 轮 P1-1）。
+					detailTruncated: typeof item.detail === 'string' && item.detail.length > 600,
 					// 与 detail 同一份截断预算：UI 有「建议」一行，不投影就永远渲染不出来
 					// （第 23 轮 P2-3，审查员 agent-38）。
 					suggestion: typeof item.suggestion === 'string' ? item.suggestion.slice(0, 300) : undefined,
+					suggestionTruncated: typeof item.suggestion === 'string' && item.suggestion.length > 300,
 					previous: item.previous,
 				})),
 				records: gate.records.slice(-MAX_RECORDS_PER_GATE).map((record) => ({
@@ -2495,7 +2499,9 @@ function createEngine(ctx) {
 						title: item.title,
 						// detail 截断保留：用户要能看到「为什么错」，但整段 2000 字符会让轮询载荷失控。
 						detail: typeof item.detail === 'string' ? item.detail.slice(0, 300) : undefined,
+						detailTruncated: typeof item.detail === 'string' && item.detail.length > 300,
 						suggestion: typeof item.suggestion === 'string' ? item.suggestion.slice(0, 300) : undefined,
+						suggestionTruncated: typeof item.suggestion === 'string' && item.suggestion.length > 300,
 					})),
 					// 插件重载后 record.reports 会被清空（serializeGate 只留字符数），
 					// 这时再输出内存里的长度会让 UI 显示「查看原文」却点不出内容；

@@ -212,7 +212,21 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.38（当前交付版）
+### 0.1.39（当前交付版）
+
+审查员复审 0.1.38 判 fail（1 条 P1 + 4 条 P2），逐条修完。
+
+- **截断提示不再靠长度猜（P1）**：同一个 `Findings` 组件既渲染实时清单（服务端 detail 截 600、suggestion 截 300），也渲染历史轮次（都截 300），客户端却统一用 `detail.length >= 600` 判断 —— 历史轮次里恰好 300 字的 detail 永远不会出现「已截断」，而正好 300 字的 suggestion 又被误标成截断。现在服务端在两处投影里直接给 `detailTruncated` / `suggestionTruncated` 布尔位，客户端只读这两个字段。
+- **删掉死代码 `sameGates`（P2）**：轮询比较换成 `fingerprint` + `state.serial` 之后旧函数没人调用，留着只会让人以为它还在生效。同时把「`setTimeout` 链、卸载即停、后台页签不轮询」这段 JSDoc 从 `fingerprint` 头顶移回 `usePoll`。
+- **分隔符与整句进词典（P2）**：`${tx('model')}：` 这类拼接把全角冒号写死在代码里，英文界面会显示 `Review model：openai/gpt-5`。新增 `sepColon`（zh `：` / en `: `）、`resetWithClear`（整句）、`roundOfTotal`（`第 {n}/{m} 轮` / `round {n} of {m}`），三处共用字符串不再手拼标点。
+- **临时失败不再挂成常驻红字（P2）**：点「立即审查」撞上 409（本轮还在进行）会把错误写进 `setError`，而那是「设置读取失败」的常驻位置 —— 这一轮结束、卡片变成「已放行」后红字还挂着。现在触发/中止的成败走 8 秒自动消失的 `notice`，常驻错误只留给设置读取；`runStarted` / `abortStarted` 两个新词条。
+- **词典测试补三块（P2）**：`objectLiteral` 先跳 `//` 与 `/* */` 再判引号（一句带撇号的英文注释就能让它配平跑飞）；新增「条件表达式里的键」（`cond ? 'a' : 'b'` 两个分支都要在词典里，只取问号/冒号后的字面量）；新增「四族动态键与服务端枚举对齐」（`phase.*` / `verdict.*` / `stop.*` / `effort.*` 逐个断言存在）。
+
+测试：`node --check index.js` / `client.js` 通过；`node --test test/*.test.mjs` → 32/32（比上一版多一条枚举对齐用例）。
+
+未做：`msg(tx, 'key', 'a' + 'b')` 这种多行拼接兜底的逐字比对仍未覆盖 —— 切片拿不到完整表达式，强行比对只会变成误报，已在测试注释里写明。
+
+### 0.1.38
 
 两位审查员并行复审 0.1.37（一位看逻辑与交互一致性，一位看安全与性能资源），都判通过，合计 11 条 P2。按「并非所有 P2 都修」的授权，只动了会影响行为与可读性的 9 条。
 

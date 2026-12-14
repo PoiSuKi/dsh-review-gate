@@ -168,33 +168,12 @@ window.__ModuleLoader__.load({
 				body: JSON.stringify(body ?? {}),
 			});
 
-		/**
-		 * 每 ms 轮询一次；组件卸载即停。
-		 *
-		 * `setTimeout` 链而不是 `setInterval`：页签在后台时浏览器本来就会把定时器压到
-		 * 分钟级，但恢复可见的瞬间会把攒下的 tick 全放出来；用户切走去看别的窗口时
-		 * 也没必要每 1.5 秒问一次宿主（第 22 轮 P2-4）。
-		 */
 		/** 轮询内容的指纹：gates / prefs / log 三者都算，serverTime 不算。 */
 		function fingerprint(data) {
 			try {
 				return JSON.stringify([data?.gates ?? null, data?.prefs ?? null, data?.log ?? null]);
 			} catch {
 				return `${Date.now()}-${Math.random()}`;
-			}
-		}
-
-		/** 两次轮询结果是否等价（忽略每次都变的 serverTime）。 */
-		function sameGates(prev, next) {
-			if (!prev || !next) return prev === next;
-			try {
-				// 日志必须一起比：服务端有几条「只写日志、不动 gates/prefs」的路径（派遣跳过、复审冷却、
-				// 没解析到写文件调用、已登记中止），只比 gates/prefs 会让设置页的事件日志停在上一次状态变化时（第 27 轮 P2-1）。
-				return JSON.stringify(prev.gates ?? null) === JSON.stringify(next.gates ?? null)
-					&& JSON.stringify(prev.prefs ?? null) === JSON.stringify(next.prefs ?? null)
-					&& JSON.stringify(prev.log ?? null) === JSON.stringify(next.log ?? null);
-			} catch {
-				return false;
 			}
 		}
 
@@ -209,6 +188,13 @@ window.__ModuleLoader__.load({
 			return window.confirm(msg(tx, 'resetConfirm', '重开将清空当前问题清单，历史轮次保留。继续？'));
 		}
 
+		/**
+		 * 每 ms 轮询一次；组件卸载即停。
+		 *
+		 * `setTimeout` 链而不是 `setInterval`：页签在后台时浏览器本来就会把定时器压到
+		 * 分钟级，但恢复可见的瞬间会把攒下的 tick 全放出来；用户切走去看别的窗口时
+		 * 也没必要每 1.5 秒问一次宿主（第 22 轮 P2-4）。
+		 */
 		function usePoll(load, ms) {
 			// serial：上一次成功拉取内容的指纹（只算 gates/prefs/log，不含每次都变的 serverTime）；
 			// at：指纹首次确认的时间，用来让「刷新于」在数据不变时也能每 15 秒前进一格（第 27 轮 P2-1/P2-2）。
@@ -351,10 +337,10 @@ window.__ModuleLoader__.load({
 						// detail 是「为什么会错、什么输入下会错」，比 title 更有用；以前从来没渲染过。
 						// 审查员按分段写「现象与触发路径」，不保留换行会被压成一整段（第 23 轮 P2-7）。
 						item.detail && item.detail !== item.title
-							? h('div', { style: { opacity: 0.85, marginTop: 1, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, `${item.detail}${item.detail.length >= 600 ? ` ${msg(t, 'truncated', '…（已截断，完整内容见「查看原文」）')}` : ''}`)
+							? h('div', { style: { opacity: 0.85, marginTop: 1, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, `${item.detail}${item.detailTruncated ? ` ${msg(t, 'truncated', '…（已截断，完整内容见「查看原文」）')}` : ''}`)
 							: null,
 						item.suggestion
-							? h('div', { style: { opacity: 0.85, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, `${msg(t, 'suggestion', '建议')}：${item.suggestion}${item.suggestion.length >= 300 ? ` ${msg(t, 'truncated', '…（已截断，完整内容见「查看原文」）')}` : ''}`)
+							? h('div', { style: { opacity: 0.85, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, `${msg(t, 'suggestion', '建议')}：${item.suggestion}${item.suggestionTruncated ? ` ${msg(t, 'truncated', '…（已截断，完整内容见「查看原文」）')}` : ''}`)
 							: null,
 					),
 				),
@@ -441,7 +427,7 @@ window.__ModuleLoader__.load({
 					'div',
 					{ style: row },
 					h(PhaseBadge, { phase: gate?.phase, t: tx }),
-					h('span', { style: { fontSize: 12, opacity: 0.7 } }, `${gate?.attemptedRound ?? gate?.round ?? 0}/${gate?.maxRounds ?? 3} ${tx('roundOf')}`),
+					h('span', { style: { fontSize: 12, opacity: 0.7 } }, tx('roundOfTotal').replace('{n}', String(gate?.attemptedRound ?? gate?.round ?? 0)).replace('{m}', String(gate?.maxRounds ?? 3))),
 					h(Counts, { counts: gate?.counts }),
 					h('span', { style: { fontSize: 11, opacity: 0.85 } }, `${tx('updated')} ${fmtTime(gate?.updatedAt)}`),
 					gate?.inflight ? h('span', { style: { fontSize: 11, color: '#2f6feb' } }, tx('running')) : null,
@@ -467,16 +453,16 @@ window.__ModuleLoader__.load({
 							disabled: running || Boolean(gate?.inflight),
 							title: gate?.inflight ? tx('inflightHint') : tx('clearHistory'),
 						},
-						`${tx('reset')}（${tx('clearHistory')}）`,
+						tx('resetWithClear'),
 					),
 					gate?.inflight ? h('button', { style: buttonStyle, onClick: () => onAbort?.(gate?.rootSessionId) }, tx('abort')) : null,
 				),
 				h(
 					'div',
 					{ style: muted },
-					`${tx('model')}：${gate?.model ? `${gate.model.provider}/${gate.model.model}${gate.model.reasoningEffort ? ` · ${effortLabel(tx, gate.model.reasoningEffort)}` : ''}${gate.model.auto ? `（${tx('autoPrefix')}：${gate.model.source ?? tx('followSession')}）` : ''}` : tx('notDispatched')}`,
+					`${tx('model')}${tx('sepColon')}${gate?.model ? `${gate.model.provider}/${gate.model.model}${gate.model.reasoningEffort ? ` · ${effortLabel(tx, gate.model.reasoningEffort)}` : ''}${gate.model.auto ? `（${tx('autoPrefix')}：${gate.model.source ?? tx('followSession')}）` : ''}` : tx('notDispatched')}`,
 				),
-				gate?.lastError ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `${tx('lastError')}：${gate.lastError}`) : null,
+				gate?.lastError ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `${tx('lastError')}${tx('sepColon')}${gate.lastError}`) : null,
 				gate?.holdUntilManual
 					? h('div', { style: { fontSize: 12, color: '#9a5b00' } }, tx('held'))
 					: null,
@@ -503,7 +489,7 @@ window.__ModuleLoader__.load({
 						h(
 							'div',
 							{ style: { ...muted, fontFamily: 'ui-monospace, monospace', marginTop: 4, wordBreak: 'break-all' } },
-							`${tx('stateLabel')}：${gate.stateFile}${typeof gate.scopeStatSize === 'number' ? `（${tx('mtimeSnapshot')} ${gate.scopeStatSize}）` : ''}`,
+							`${tx('stateLabel')}${tx('sepColon')}${gate.stateFile}${typeof gate.scopeStatSize === 'number' ? `（${tx('mtimeSnapshot')} ${gate.scopeStatSize}）` : ''}`,
 						),
 					)
 					: null,
@@ -675,7 +661,7 @@ window.__ModuleLoader__.load({
 						'div',
 						{ style: { ...row, marginTop: 8 } },
 						h('button', { type: 'button', style: buttonStyle, disabled: running, onClick: () => onRun?.(sessionId, false) }, tx('run')),
-						h('button', { type: 'button', style: buttonStyle, disabled: running, onClick: () => { if (confirmReset(tx, currentCounts)) onRun?.(sessionId, true); } }, `${tx('reset')}（${tx('clearHistory')}）`),
+						h('button', { type: 'button', style: buttonStyle, disabled: running, onClick: () => { if (confirmReset(tx, currentCounts)) onRun?.(sessionId, true); } }, tx('resetWithClear')),
 					),
 				),
 			);
@@ -804,8 +790,11 @@ window.__ModuleLoader__.load({
 			const [error, setError] = React.useState('');
 			const [loading, setLoading] = React.useState(true);
 			const [notice, setNotice] = React.useState('');
+			// 临时提示（触发成功 / 409 / 中止失败）要能自己消失，用一个跨渲染的计时器句柄。
+			const noticeTimer = React.useRef(null);
 			const [busy, setBusy] = React.useState(false);
 			const [draft, setDraft] = React.useState(null);
+			React.useEffect(() => () => { if (noticeTimer.current) clearTimeout(noticeTimer.current); }, []);
 			// 「最多复审」是受控输入：服务端会钳到 1–6，草稿要能跟着回写。
 			const [roundsDraft, setRoundsDraft] = React.useState('3');
 			const [efforts, setEfforts] = React.useState([]);
@@ -894,22 +883,34 @@ window.__ModuleLoader__.load({
 				void save({ [key]: event.target.checked }, msg(tx, 'saved', '已保存'));
 			};
 
+			// 这两处以前把失败写进 setError，而那是「设置读取失败」的常驻位置：
+			// 一次 409（本轮审查还在进行）会一直挂在页面顶部，直到用户再保存一次设置（第 27 轮 P2-4）。
+			// 现在临时失败走 notice，几秒后自己消失；常驻错误只留给设置读取。
+			const flashNotice = (text) => {
+				setNotice(text);
+				if (noticeTimer.current) clearTimeout(noticeTimer.current);
+				noticeTimer.current = setTimeout(() => setNotice(''), 8000);
+			};
 			const runFromSettings = async (sessionId, reset) => {
 				if (!sessionId) return;
+				setError('');
 				setBusy(true);
 				try {
 					await postJson('/api/review-gate/run', { sessionId, reset: reset === true });
+					flashNotice(msg(tx, 'runStarted', '已经派出审查'));
 				} catch (error2) {
-					setError(error2?.message ?? String(error2));
+					flashNotice(`${msg(tx, 'runFailed', '触发失败')}：${error2?.message ?? String(error2)}`);
 				} finally {
 					setBusy(false);
 				}
 			};
 			const abortFromSettings = async (sessionId) => {
+				setError('');
 				try {
 					await postJson('/api/review-gate/abort', { sessionId });
+					flashNotice(msg(tx, 'abortStarted', '已请求中止'));
 				} catch (error2) {
-					setError(error2?.message ?? String(error2));
+					flashNotice(`${msg(tx, 'abortFailed', '中止失败')}：${error2?.message ?? String(error2)}`);
 				}
 			};
 
@@ -1332,6 +1333,8 @@ window.__ModuleLoader__.load({
 			teamTag: '团队协作',
 			failedTag: '失败',
 			sessionTag: '会话',
+			runStarted: '已经派出审查',
+			abortStarted: '已请求中止',
 			runFailed: '触发失败',
 			abortFailed: '中止失败',
 			// 这几个 key 只用于 aria-label：可见标签走 msg() 兜底，读屏软件走 tx()，
@@ -1394,6 +1397,9 @@ window.__ModuleLoader__.load({
 			'savedEffort': '推理等级已保存',
 			'modelDefault': '模型默认',
 			'noEffort': '该模型没有可调等级',
+			sepColon: '：',
+			roundOfTotal: '第 {n}/{m} 轮',
+			resetWithClear: '重开闸门（清空当前问题清单）',
 			effortFollowSession: '跟随本会话模型的默认等级',
 			'blockOn': '阻断等级',
 			'savedRules': '闸门规则已保存',
@@ -1481,6 +1487,8 @@ window.__ModuleLoader__.load({
 			teamTag: 'team',
 			failedTag: 'Failed',
 			sessionTag: 'Session',
+			runStarted: 'Review dispatched',
+			abortStarted: 'Abort requested',
 			runFailed: 'Could not start the review',
 			abortFailed: 'Could not abort',
 			toggleEnabled: 'Enable pre-delivery review',
@@ -1509,6 +1517,9 @@ window.__ModuleLoader__.load({
 			pickProviderFirst: '(pick a provider first)',
 			effortFollowSession: 'follow this session model default level',
 			noEffort: 'no adjustable effort for this model',
+			sepColon: ': ',
+			roundOfTotal: 'round {n} of {m}',
+			resetWithClear: 'reset gate (clear current findings)',
 			savedModel: 'Model saved',
 			promptCard: 'Review prompt',
 			fillDefault: 'Fill in the default prompt',

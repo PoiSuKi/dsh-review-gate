@@ -34,6 +34,18 @@ function objectLiteral(source, name) {
 			else if (ch === quote) quote = '';
 			continue;
 		}
+		// 注释必须先跳掉：注释里出现一个撇号（比如 don't）会被当成字符串起点，
+		// 后面的括号全被吞进「字符串」里，测试报的「没有闭合」与语义无关（第 27 轮 P2-5）。
+		if (ch === '/' && source[i + 1] === '/') {
+			const eol = source.indexOf('\n', i);
+			i = eol < 0 ? source.length : eol;
+			continue;
+		}
+		if (ch === '/' && source[i + 1] === '*') {
+			const end = source.indexOf('*/', i + 2);
+			i = end < 0 ? source.length : end + 1;
+			continue;
+		}
 		if (ch === "'" || ch === '"' || ch === '`') {
 			quote = ch;
 			continue;
@@ -102,6 +114,38 @@ test('代码里引用的键都在词典里', () => {
 	const unknown = [...used].filter((key) => !(key in zh)).sort();
 	assert.deepEqual(unknown, [], `这些键没有进词典（界面会显示裸 key）：${unknown.join(', ')}`);
 	assert.ok(used.size > 50, `只认到 ${used.size} 个键，正则可能失效了`);
+
+	// 条件表达式取 key（`msg(tx, cond ? 'a' : 'b', …)`）：上面的正则连 key 都抓不到，
+	// 拼错一个字母测试照样绿（第 27 轮 P2-5）。
+	const conditional = new Set();
+	for (const match of SOURCE.matchAll(/msg\(\s*(?:tx|t)\s*,\s*([^,]*\?[^,]*),/gu)) {
+		// 只取三元的两个分支（问号/冒号后面的字面量）；比较式左边那个 'subagent' 是取值不是键名。
+		for (const branch of match[1].matchAll(/[?:]\s*'([A-Za-z0-9_.]+)'/gu)) conditional.add(branch[1]);
+	}
+	const conditionalMissing = [...conditional].filter((key) => !(key in zh)).sort();
+	assert.deepEqual(conditionalMissing, [], `条件表达式里的键没有进词典：${conditionalMissing.join(', ')}`);
+	assert.ok(conditional.size > 0, '没扫到条件表达式取词，正则可能失效了');
+});
+
+test('四族动态键与服务端枚举对齐', () => {
+	// `phase.${x}` / `effort.${x}` / `verdict.${x}` / `stop.${x}` 是运行时拼出来的，
+	// 上面的字面量扫描一个都覆盖不到；而客户端枚举一旦比服务端落后，中文界面就会
+	// 直接露出英文（第 27 轮 P2-5）。
+	const families = {
+		phase: ['idle', 'reviewing', 'awaiting-fix', 'passed', 'blocked', 'failed'],
+		verdict: ['pass', 'fail', 'unparsed', 'empty', 'unknown'],
+		stop: ['completed', 'aborted', 'timeout', 'error', 'max-tokens', 'refusal'],
+		effort: ['low', 'medium', 'high', 'xhigh', 'max'],
+	};
+	const missing = [];
+	for (const [family, values] of Object.entries(families)) {
+		for (const value of values) {
+			const key = `${family}.${value}`;
+			if (!(key in zh)) missing.push(`zh 缺 ${key}`);
+			if (!(key in en)) missing.push(`en 缺 ${key}`);
+		}
+	}
+	assert.deepEqual(missing, [], `枚举词条缺失：${missing.join(', ')}`);
 });
 
 test('msg() 的兜底文案与词典词条一致（防止只改一边）', () => {
