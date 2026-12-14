@@ -262,4 +262,10 @@ test('pathKey 把同一文件的三种写法归一到同一个键', () => {
 	assert.equal(relative, absolute);
 	// 别的盘符下的同名相对路径不能被并进同一个键，否则两个文件会被当成一个送审。
 	assert.notEqual(pathKey(gate, 'C:/other/x.js'), pathKey(gate, 'D:/DSH WORK/other/x.js'));
+	// 同一个盘符、但在 cwd 之外的绝对路径，也不能和 cwd 内的同名相对路径并键：
+	// 0.1.18 及之前盘符被剥掉，后写入的那个文件会被 addDirty 当成重复项静默丢弃。
+	assert.notEqual(pathKey(gate, 'D:/other/x.js'), pathKey(gate, 'other/x.js'));
+	assert.equal(pathKey(gate, 'D:/other/x.js'), 'd:/other/x.js');
+	// cwd 为空（首轮还没拿到工作目录）时更要保守：绝对路径保留盘符，相对路径保持原样。
+	assert.notEqual(pathKey({ cwd: '' }, 'D:/other/x.js'), pathKey({ cwd: '' }, 'other/x.js'));
 });

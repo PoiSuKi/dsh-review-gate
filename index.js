@@ -108,10 +108,23 @@ function pruneReports(dir) {
 	}
 }
 
+/** 数据目录只建一次：每次写流水账都 mkdirSync 是宿主主线程上的同步磁盘调用。 */
+let dataDirReady = false;
+function ensureDataDir() {
+	if (dataDirReady) return true;
+	try {
+		mkdirSync(DATA_DIR, { recursive: true });
+		dataDirReady = true;
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 /** 写一行流水账；失败静默（不能让日志拖垮审查）。 */
 function journal(kind, data) {
 	try {
-		mkdirSync(DATA_DIR, { recursive: true });
+		if (!ensureDataDir()) return;
 		if (statSync(JOURNAL_PATH, { throwIfNoEntry: false })?.size > 512 * 1024) writeFileSync(JOURNAL_PATH, '');
 		appendFileSync(JOURNAL_PATH, `${JSON.stringify({ at: new Date().toISOString(), kind, ...data })}\n`, 'utf8');
 	} catch {
@@ -434,21 +447,36 @@ function roundErrorText({ verdict, stopReason, reportChars, reportFile, held }) 
  */
 function extractJsonBlock(text) {
 	if (typeof text !== 'string') return undefined;
-	const starts = new Set();
+	const fences = [];
 	// 用字符类写三个反引号：源码里不留裸反引号，切函数做单测时不会被误判成模板字符串。
-	for (const match of text.matchAll(/[\u0060]{3}[ \t]*(?:json|JSON)?[ \t]*\r?\n?/gu)) starts.add(match.index + match[0].length);
-	// 逐字符找花括号：不用正则，既省一次全文扫描，也免得正则里的 `{` 被误当成控制字符。
-	for (let index = 0; index < text.length; index += 1) if (text.charCodeAt(index) === 123) starts.add(index);
-	const ordered = [...starts].sort((a, b) => b - a);
-	for (const start of ordered.slice(0, 600)) {
+	for (const match of text.matchAll(/[\u0060]{3}[ \t]*(?:json|JSON)?[ \t]*\r?\n?/gu)) fences.push(match.index + match[0].length);
+	const tryStart = (start) => {
 		const candidate = sliceBalancedObject(text, start);
-		if (!candidate) continue;
+		if (!candidate) return undefined;
 		try {
 			const parsed = JSON.parse(candidate);
 			if (looksLikeReport(parsed)) return parsed;
 		} catch {
 			// 这一段不是合法 JSON（半截对象 / 代码片段里的花括号），继续往前找。
 		}
+		return undefined;
+	};
+	// 先试围栏正文起点（从后往前）：结论块通常就贴在最后一个 json 围栏后面，
+	// 这条路径与正文长度无关，不会因为报告里有几百个代码片段就先撞上数量上限。
+	for (const start of [...fences].sort((a, b) => b - a)) {
+		const parsed = tryStart(start);
+		if (parsed) return parsed;
+	}
+	// 再退到「任意左花括号起点」暴力回溯。上限从 600 提到 5000：一份 120 条 findings 的报告
+	// （每条 detail 带代码片段）轻易超过 600 个花括号，外层对象的起点会被挤出去，
+	// 整轮被误判成「无法解析」——0.1.16 之前真机上出现过。
+	const starts = new Set(fences);
+	// 逐字符找花括号：不用正则，既省一次全文扫描，也免得正则里的 `{` 被误当成控制字符。
+	for (let index = 0; index < text.length; index += 1) if (text.charCodeAt(index) === 123) starts.add(index);
+	const ordered = [...starts].sort((a, b) => b - a);
+	for (const start of ordered.slice(0, 5000)) {
+		const parsed = tryStart(start);
+		if (parsed) return parsed;
 	}
 	return undefined;
 }
@@ -825,14 +853,14 @@ function createEngine(ctx) {
 		if (out.startsWith('//?/')) out = out.slice(4);
 		const base = String(gate?.cwd ?? '').replaceAll('\\', '/').replace(/\/+$/u, '');
 		if (base && out.toLowerCase().startsWith(`${base.toLowerCase()}/`)) out = out.slice(base.length + 1);
-		// 盘符只在和 cwd 同一个盘时才去掉：`C:/other/x.js` 与 `D:/cwd/other/x.js`
-		// 若都归一成 `other/x.js`，两个不同文件会被当成同一份送审。
-		const drive = out.match(/^([A-Za-z]):[/\\]/u);
-		if (drive) {
-			const cwdDrive = base.match(/^([A-Za-z]):/u)?.[1] ?? '';
-			if (drive[1].toLowerCase() === cwdDrive.toLowerCase()) out = out.slice(2);
-		}
-		return out.replace(/^\/+/u, '').toLowerCase();
+		// 盘符**一律保留**：位于 cwd 内的绝对路径上一行已经剥掉前缀（不会走到这里），
+		// 相对路径本来就没有盘符。曾经在「盘符与 cwd 同盘」时剥掉盘符，于是
+		// `D:/other/x.js`（cwd 之外的真实文件）与相对路径 `other/x.js`
+		// （实为 `D:/DSH WORK/other/x.js`）归一成同一个键：后写入的那个被 addDirty
+		// 当成重复项静默丢弃，永远不进提示词、也永远不会被审。
+		const hasDrive = /^[A-Za-z]:[/\\]/u.test(out);
+		if (!hasDrive) out = out.replace(/^\/+/u, '');
+		return out.toLowerCase();
 	};
 
 	/** 把文件加进待审集合；返回是否是新增（用于计数）。 */
@@ -1201,6 +1229,9 @@ function createEngine(ctx) {
 				gate.findings = record.findings;
 				gate.counts = record.counts;
 			}
+			// 这批 findings 来自「半份报告」，主 agent 一行都还没改。下一轮必须按**首轮**审，
+			// 否则提示词会声称「上一轮报告已经改过」，还可能被审查员把条目顺手标成 fixed。
+			gate.partial = true;
 			// 连续失败计数：模型持续不吐 JSON / 持续超时时不能每轮空闲都重烧一次。
 			gate.failStreak = (gate.failStreak ?? 0) + 1;
 			gate.attemptedRound = record.round;
@@ -1211,6 +1242,7 @@ function createEngine(ctx) {
 
 		gate.findings = record.findings;
 		gate.counts = record.counts;
+		gate.partial = false;
 		gate.scope = record.files;
 		gate.round = record.round;
 		gate.attemptedRound = record.round;
@@ -1234,7 +1266,10 @@ function createEngine(ctx) {
 		// 另外「只送审前 40 个」时也有剩余文件，它们同样还没被审过，标记得留着。
 		gate.fromSubagent = gate.dirty.size === 0 ? false : gate.fromSubagent;
 		touch(gate);
-		pushLog(`第 ${record.round} 轮完成：${gate.phase}（P0=${record.counts.P0} P1=${record.counts.P1} P2=${record.counts.P2}）`);
+		pushLog(
+			`第 ${record.round} 轮完成：${gate.phase}（P0=${record.counts.P0} P1=${record.counts.P1} P2=${record.counts.P2}）`
+				+ (record.nonBlockingOnly ? '；审查员判了 fail，但问题全在不阻断的等级里，按放行处理' : ''),
+		);
 	};
 
 	/**
@@ -1246,7 +1281,9 @@ function createEngine(ctx) {
 		if (!prefs.enabled && !options.force) return;
 
 		// 新一轮还是复审：由「上一轮是否留下 open 问题」决定，而不是靠主 agent 声明。
-		const isRecheck = gate.findings.length > 0 && gate.phase !== 'passed';
+		// 「上一轮真的完成过」才是复审：失败轮会把半份 findings 留在闸门上做展示，
+		// 那批问题主 agent 还没改，按复审审会让审查员去核对根本不存在的修改。
+		const isRecheck = gate.findings.length > 0 && gate.phase !== 'passed' && gate.partial !== true;
 		if (!isRecheck && gate.phase === 'passed') {
 			// 上一轮已放行，这一批是新的改动：开新闸门。
 			gate.findings = [];
@@ -1293,6 +1330,8 @@ function createEngine(ctx) {
 				: `目录里有 ${catalog.length} 个供应商，但没解析出可用模型`;
 			throw new Error(`没有可用的审查模型（${detail}）。自动选择会跟随本会话模型；也可以在「设置 → 交付前审查」里手动选模型。`);
 		}
+		// 解析模型可能要几秒（拉目录 + 读会话模型），这期间用户可能已经点了「中止」。
+		if (takePendingAbort(gate.rootSessionId)) throw new Error('审查在准备阶段被中止');
 
 		// 复审要把上一轮审过的文件一起带上：主 agent 常常只改其中一个文件，
 		// 另一个文件里没修的问题、以及改 A 时连带引入的问题，不重新读就会漏。
@@ -1335,6 +1374,7 @@ function createEngine(ctx) {
 		try {
 			const enough = await waitForCapacity(agent, controller, teamCount);
 			if (enough === 'aborted') throw controller.signal.reason ?? new Error('用户中止');
+			if (takePendingAbort(gate.rootSessionId)) throw new Error('审查在准备阶段被中止');
 			if (!enough) throw new Error('宿主并发已满（不抢占其他 agent 的资源），本轮跳过；主 agent 下次空闲时会再试。');
 
 			for (let index = 0; index < teamCount; index += 1) {
@@ -1382,6 +1422,9 @@ function createEngine(ctx) {
 			const seen = new Set();
 			let verdict = 'unknown';
 			let stopReason = 'completed';
+			// 「审查员写了 fail，但阻断等级一条都没有」时，记录与闸门会一个说 fail、
+			// 一个说已放行。统一成 pass，并在记录里留个标记让人知道这是仅建议项。
+			let nonBlockingOnly = false;
 			let parsedCount = 0;
 			for (const [index, result] of results.entries()) {
 				// 取第一个非 completed 的原因：团队模式下「一个被中止 + 一个正常」，
@@ -1426,7 +1469,12 @@ function createEngine(ctx) {
 				// 阻断等级是可配置的：只勾 P0 的人不该因为一条 P1 被拦下，也不该看到
 				// 「审查员说 fail、闸门说已放行」这种自相矛盾的组合。
 				const blockingCount = (gate.blockOn ?? ['P0', 'P1']).reduce((sum, severity) => sum + (counts[severity] ?? 0), 0);
-				verdict = blockingCount > 0 ? 'fail' : verdict === 'pass' ? 'pass' : 'fail';
+				if (blockingCount > 0) {
+					verdict = 'fail';
+				} else if (verdict !== 'pass') {
+					verdict = 'pass';
+					nonBlockingOnly = true;
+				}
 			} else if (verdict === 'unknown') {
 				verdict = 'pass';
 			}
@@ -1469,6 +1517,7 @@ function createEngine(ctx) {
 				model: { provider: route.provider, model: route.model, reasoningEffort: route.reasoningEffort, auto: route.auto, source: route.source },
 				counts,
 				verdict,
+				nonBlockingOnly,
 				findings,
 				carried,
 				// 保留真实原因（aborted / max-tokens / refusal …），否则记录里连线索都不剩。
@@ -1548,6 +1597,17 @@ function createEngine(ctx) {
 	 * 派出两份同样的审查。`pending` 是同步集合，先把位置占住再去做异步的模型解析。
 	 */
 	const pending = new Set();
+	/**
+	 * 「预备期」里的中止请求：解析模型、等并发空位（最长 90 秒）时还没有 controller
+	 * 可以 abort，`inflight` 里也没有条目。旧实现这期间点中止只会拿到 404，
+	 * 界面上也没有「进行中」。这里登记意愿，runReview 过完每个 await 就自己退出。
+	 */
+	const pendingAbort = new Set();
+	const takePendingAbort = (id) => {
+		if (!pendingAbort.has(id)) return false;
+		pendingAbort.delete(id);
+		return true;
+	};
 	const dispatch = async (gate, options = {}) => {
 		const id = gate.rootSessionId;
 		if (pending.has(id)) {
@@ -1564,6 +1624,7 @@ function createEngine(ctx) {
 			await runReview(gate, options);
 		} finally {
 			pending.delete(id);
+			pendingAbort.delete(id);
 		}
 	};
 
@@ -1621,7 +1682,12 @@ function createEngine(ctx) {
 		if (!info?.id || !info?.parentSessionId) return;
 		parents.set(String(info.id), String(info.parentSessionId));
 		// 自己派的审查员结束：由 dispatch 里的 await 收尾，这里绝不能触发下一轮。
-		if (reviewerIds.has(String(info.id))) return;
+		// 条目必须在这里就删掉：审查员每轮都会新建会话，不删就是随轮次线性增长的泄漏，
+		// 而 rootSessionOf 每次都要遍历 parents。
+		if (reviewerIds.has(String(info.id))) {
+			parents.delete(String(info.id));
+			return;
+		}
 		const root = rootSessionOf(String(info.parentSessionId));
 		const gate = gateOf(root);
 		// 重载期间失去父级的子会话会自建闸门：这里把它名下的改动搬回根闸门，别让它们留在
@@ -1653,7 +1719,11 @@ function createEngine(ctx) {
 		if (inflight.has(id)) return;
 		const prefs = readPrefs(ctx);
 		if (!prefs.enabled) return;
-		journal('idle', { sessionId: id, phase: gate.phase, dirty: gate.dirty.size, fromSubagent: gate.fromSubagent });
+		// 空闲事件很频繁，而 journal 是同步磁盘写（还在宿主主线程上）。
+		// 闸门没事可做时不留痕，免得每次轮询都付一次 mkdir + stat + append。
+		if (gate.dirty.size > 0 || gate.findings.length > 0 || gate.phase === 'awaiting-fix') {
+			journal('idle', { sessionId: id, phase: gate.phase, dirty: gate.dirty.size, fromSubagent: gate.fromSubagent });
+		}
 
 		if (gate.phase === 'awaiting-fix') {
 			if (!prefs.autoRecheck) return;
@@ -1771,7 +1841,9 @@ function createEngine(ctx) {
 				lastError: gate.lastError,
 				lastReviewAt: gate.lastReviewAt,
 				updatedAt: gate.updatedAt,
-				inflight: inflight.has(gate.rootSessionId),
+				// 预备期（解析模型 / 等并发空位）也要算「进行中」：否则头部入口不显示进度，
+				// 中止按钮也点不动，用户只能看着「上一轮状态」发呆。
+				inflight: inflight.has(gate.rootSessionId) || pending.has(gate.rootSessionId),
 				// UI 要能说明两件事：这个闸门是不是被「中止」暂停了，
 				// 以及待审清单有没有被落盘（重载后还能不能接着审）。
 				holdUntilManual: gate.holdUntilManual === true,
@@ -1811,11 +1883,32 @@ function createEngine(ctx) {
 		};
 	};
 
+	/**
+	 * 读请求体，并挡掉跨站「简单请求」。
+	 *
+	 * 三个写路由（settings / run / abort）都能改设置、能烧配额派 agent，但 `request.json()`
+	 * 不看 content-type：任何页面都能用 `mode:'no-cors'` 发一个 `text/plain` 的 POST
+	 * （简单请求不触发预检，还能带 cookie），被这里当成正常 JSON 指令执行。
+	 * 所以：类型必须是 application/json，且带了 Sec-Fetch-Site 时必须同源。
+	 */
 	const readJson = async (request) => {
+		const site = request.headers.get('sec-fetch-site');
+		if (site && site !== 'same-origin' && site !== 'none') throw new Error('跨站请求被拒绝。');
+		const type = String(request.headers.get('content-type') ?? '').toLowerCase();
+		if (!type.startsWith('application/json')) throw new Error('请求体必须是 application/json。');
 		try {
 			return await request.json();
 		} catch {
 			return {};
+		}
+	};
+
+	/** 把 readJson 的拒绝变成可回给前端的 403，而不是一条 500。 */
+	const readJsonSafe = async (request) => {
+		try {
+			return { body: await readJson(request) };
+		} catch (error) {
+			return { error: error?.message ?? '请求体不合法。' };
 		}
 	};
 
@@ -1843,7 +1936,9 @@ function createEngine(ctx) {
 			});
 		}
 
-		const body = await readJson(request);
+		const parsed = await readJsonSafe(request);
+		if (parsed.error) return Response.json({ ok: false, error: parsed.error }, { status: 403 });
+		const body = parsed.body;
 		const patch = body?.patch && typeof body.patch === 'object' ? body.patch : body;
 		const next = {};
 		if (patch.enabled !== undefined) next.enabled = Boolean(patch.enabled);
@@ -1897,7 +1992,9 @@ function createEngine(ctx) {
 	};
 
 	const handleRun = async (request) => {
-		const body = await readJson(request);
+		const parsed = await readJsonSafe(request);
+		if (parsed.error) return Response.json({ ok: false, error: parsed.error }, { status: 403 });
+		const body = parsed.body;
 		const sessionId = String(body?.sessionId ?? '');
 		if (!sessionId) return Response.json({ ok: false, error: '缺少 sessionId。' }, { status: 400 });
 		const gate = gateOf(rootSessionOf(sessionId));
@@ -1945,11 +2042,23 @@ function createEngine(ctx) {
 	};
 
 	const handleAbort = async (request) => {
-		const body = await readJson(request);
+		const parsed = await readJsonSafe(request);
+		if (parsed.error) return Response.json({ ok: false, error: parsed.error }, { status: 403 });
+		const body = parsed.body;
 		const sessionId = String(body?.sessionId ?? '');
 		const rootSessionId = rootSessionOf(sessionId);
 		const entry = inflight.get(rootSessionId);
-		if (!entry) return Response.json({ ok: false, error: '这个会话没有进行中的审查。' }, { status: 404 });
+		if (!entry) {
+			// 还在预备期（解析模型 / 等并发空位）：没有 controller 可 abort，
+			// 登记意愿让 runReview 过完当前 await 就退出。旧实现这里直接 404，
+			// 用户看到的是「点了没反应」，而预备期最长有 90 秒。
+			if (pending.has(rootSessionId)) {
+				pendingAbort.add(rootSessionId);
+				pushLog('已登记中止：本轮还在准备阶段，解析完模型就会退出');
+				return Response.json({ ok: true, rootSessionId, stage: 'preparing', pending: true });
+			}
+			return Response.json({ ok: false, error: '这个会话没有进行中的审查。' }, { status: 404 });
+		}
 		// 中止 ≠ 失败重试：标记成「暂停到手动触发」，否则主 agent 下一次 idle
 		// 就会把同一批文件再派一轮，用户的中止等于没点。
 		const gate = gateOf(rootSessionId);

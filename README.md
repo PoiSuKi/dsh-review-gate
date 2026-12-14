@@ -212,7 +212,21 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.18（当前交付版）
+### 0.1.19（当前交付版）
+
+第 11 轮复审（P0 0 / P1 1 / P2 8）之后的修复：
+
+- **P1：`pathKey` 把「同盘符、cwd 之外」的绝对路径并成 cwd 内的同名相对路径**：`D:/other/x.js` 剥掉盘符后得到 `other/x.js`，与相对路径 `other/x.js`（实为 `D:/DSH WORK/other/x.js`）同键；`addDirty` 查到键已存在就返回 false，第二个文件既不进待审清单也不进提示词，`changedSinceScope` 还会 stat 到错的文件。现在盘符一律保留（cwd 内的绝对路径在此前一步已剥掉前缀），并补「同盘 cwd 外绝对路径」与「cwd 为空」两条断言。
+- **P2：预备期（解析模型 / 等并发空位，最长 90 秒）点「中止」返回 404**：这期间既不在 `inflight` 里，界面也不显示「进行中」。改为登记 `pendingAbort`，`runReview` 过完每个 await 就退出；`stateFor` 的 `inflight` 把 `pending` 也算进来，头部入口能显示进度和中止按钮。
+- **P2：审查员判 fail、问题全在不阻断等级时，记录说 fail、闸门说已放行**：`blockingCount === 0` 且审查员给 fail 时统一记为 `pass`，并在记录上加 `nonBlockingOnly`，日志写明「问题全在不阻断的等级里，按放行处理」。
+- **P2：团队模式首轮失败留下的半份 findings 让下一轮误判成复审**：主 agent 一行没改，提示词却声称「上一轮已修改」。失败分支置 `gate.partial`，`isRecheck` 要求 `!gate.partial`，成功轮清零。
+- **P2：中文界面读屏读出 `provider`/`modelId`/`effort`/`promptCard`**：这 4 个 key 只用于 `aria-label`，`zh` 字典缺项时 `tx()` 直接返回 key。补齐字典项。
+- **P2：`extractJsonBlock` 只试最后 600 个左花括号起点**：120 条 findings、每条 detail 带代码片段时轻易超过 600，外层对象的起点被挤出窗口，整轮误判「无法解析」。改成先按围栏正文起点从后往前走一遍（与正文长度无关），再暴力回溯并把上限提到 5000。
+- **P2：三个写路由不校验来源**：`readJson` 现在要求 `content-type: application/json`，且 `Sec-Fetch-Site` 存在时必须是 `same-origin` / `none`，否则 403 —— 跨站 `text/plain` 简单请求不能再改写提示词或触发派遣。
+- **P2：每次空闲都同步写流水账**：`journal('idle')` 只在「有待审改动 / 有未修问题 / 正待修改」时写，数据目录 `mkdirSync` 改为进程内只做一次。
+- **P2：审查员会话的 `parents` 条目泄漏**：`onSubagentEnd` 的审查员分支先 `parents.delete` 再返回，长时间运行不再随轮次线性增长，也不会在结束事件晚到时多打一行「子 agent 完成写入」。
+
+### 0.1.18
 
 第 10 轮复审（P0 0 / P1 0 / P2 10）之后的修复：
 

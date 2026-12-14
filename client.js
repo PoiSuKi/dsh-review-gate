@@ -1085,6 +1085,12 @@ window.__ModuleLoader__.load({
 			sessionTag: '会话',
 			runFailed: '触发失败',
 			abortFailed: '中止失败',
+			// 这几个 key 只用于 aria-label：可见标签走 msg() 兜底，读屏软件走 tx()，
+			// 字典缺 key 时读出来的是英文字段名本身。
+			provider: '供应商',
+			modelId: '模型',
+			effort: '推理等级',
+			promptCard: '审查提示词',
 			'phase.idle': '待命',
 			'phase.reviewing': '审查中',
 			'phase.awaiting-fix': '待修改',
