@@ -212,7 +212,17 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.26（当前交付版）
+### 0.1.27（当前交付版）
+
+第 18 轮修复（0.1.26）上线后真机复验的收尾改动。
+
+- **默认提示词的输出契约补两条硬规则**：`detail` / `suggestion` 只写纯文本、不贴多行代码、不出现未转义双引号，字符串内的换行必须写成 `\n`；并明确「json 块必须整体是合法 JSON」。起因是一次真实运行：审查员（ollama / glm-5.4）给出的报告内容质量很高，但 `detail` 里直接贴了 `for (const …` 这样的代码片段，裸双引号把 JSON 提前收尾，14k 字符的报告无法 `JSON.parse`，闸门按设计拦下并落盘原文（`C:\Users\75333\.dsh\review-gate\reports\rg-1-ghtje.txt`），但那一轮没有结论可用。这类失败解析器救不了，只能在契约里堵。
+  - 注意：只有在设置里用默认提示词时才会自动获得这条规则；自己改过提示词的，需要把 `{{reportContract}}` 保留（或自行补充等价规则）。
+- **解析器侧保持原判**：`extractJsonBlock()` 对那份真机报告仍然返回 `undefined` —— 这是正确行为（原文确实是非法 JSON），不是回归；0.1.26 修的「长 `summary` 前缀导致顶层对象被预筛跳过」是另一类失败，已由单测覆盖。
+
+测试：`node --test` **15 项全过**；`node --check prompt-default.mjs` 通过。
+
+### 0.1.26
 
 第 18 轮复审（P0 0 / P1 1 / P2 6）的修复。
 
