@@ -351,7 +351,11 @@ window.__ModuleLoader__.load({
 						'details',
 						{},
 						h('summary', { style: { ...muted, cursor: 'pointer' } }, `${tx('scope')}（${gate.scope.length}）`),
-						h('div', { style: { ...muted, fontFamily: 'ui-monospace, monospace', marginTop: 4 } }, gate.scope.join('\n')),
+						h(
+							'div',
+							{ style: { ...muted, fontFamily: 'ui-monospace, monospace', marginTop: 4, whiteSpace: 'pre-wrap' } },
+							gate.scope.join('\n'),
+						),
 					)
 					: null,
 				Array.isArray(gate?.dirtyFiles) && gate.dirtyFiles.length > 0
@@ -834,13 +838,21 @@ window.__ModuleLoader__.load({
 					h(
 						'div',
 						{ style: muted },
-						'「只审代码」覆盖前端、后端、脚本与配置等近乎所有语言和扩展名（.ts/.py/.go/.java/.rs/.sql/Dockerfile…）；' +
-							'README、Word/PDF、表格、图片、设计稿这类写文件不会触发审查。改成「全部」就按字面意思，本轮写过什么都审。',
+						msg(
+							tx,
+							'reviewScopeExplain',
+							'「只审代码」覆盖前端、后端、脚本与配置等近乎所有语言和扩展名（.ts/.py/.go/.java/.rs/.sql/Dockerfile…）；' +
+								'README、Word/PDF、表格、图片、设计稿这类写文件不会触发审查。改成「全部」就按字面意思，本轮写过什么都审。',
+						),
 					),
 					h(
 						'div',
 						{ style: muted },
-						'判定只看两条：① 主 agent 这一轮已经结束（会话转空闲）；② 本轮有还没审过的改动。与代码是主 agent 自己写的、还是它派出子 agent 写的无关；改完后的复审同样只看“有没有改动”。',
+						msg(
+							tx,
+							'triggerExplain',
+							'判定只看两条：① 主 agent 这一轮已经结束（会话转空闲）；② 本轮有还没审过的改动。与代码是主 agent 自己写的、还是它派出子 agent 写的无关；改完后的复审同样只看“有没有改动”。',
+						),
 					),
 				),
 
@@ -905,12 +917,22 @@ window.__ModuleLoader__.load({
 								efforts.map((item) => h('option', { key: item.id, value: item.id }, effortText(item))),
 							),
 						),
-						h('span', { style: muted }, modelRow ? `模型 id：${modelRow.id}` : '留空 = 跟随本会话正在用的模型；读不到会话模型时才退回目录首项'),
+						h(
+							'span',
+							{ style: muted },
+							modelRow
+								? `${msg(tx, 'modelId', '模型')} id：${modelRow.id}`
+								: msg(tx, 'modelIdHint', '留空 = 跟随本会话正在用的模型；读不到会话模型时才退回目录首项'),
+						),
 					),
 					h(
 						'div',
 						{ style: muted },
-						'审查由插件用这里选定的模型另派一个独立会话（provider: spawn，不复用主会话上下文，也不是 fork）。',
+						msg(
+							tx,
+							'dispatchExplain',
+							'审查由插件用这里选定的模型另派一个独立会话（provider: spawn，不复用主会话上下文，也不是 fork）。',
+						),
 					),
 				),
 
@@ -1154,6 +1176,13 @@ window.__ModuleLoader__.load({
 			'restoreDefault': '恢复默认并保存',
 			'savedPrompt': '提示词已保存',
 			'savePrompt': '保存提示词',
+			reviewScopeExplain:
+				'「只审代码」覆盖前端、后端、脚本与配置等近乎所有语言和扩展名（.ts/.py/.go/.java/.rs/.sql/Dockerfile…）；' +
+				'README、Word/PDF、表格、图片、设计稿这类写文件不会触发审查。改成「全部」就按字面意思，本轮写过什么都审。',
+			triggerExplain:
+				'判定只看两条：① 主 agent 这一轮已经结束（会话转空闲）；② 本轮有还没审过的改动。与代码是主 agent 自己写的、还是它派出子 agent 写的无关；改完后的复审同样只看“有没有改动”。',
+			modelIdHint: '留空 = 跟随本会话正在用的模型；读不到会话模型时才退回目录首项',
+			dispatchExplain: '审查由插件用这里选定的模型另派一个独立会话（provider: spawn，不复用主会话上下文，也不是 fork）。',
 		};
 
 		const en = {
@@ -1254,6 +1283,14 @@ window.__ModuleLoader__.load({
 				'After a subagent writes code, the plugin dispatches a separate review agent on the model selected below ' +
 				'(independent context, not a fork). Findings are graded P0/P1/P2 and delivered back to the session agent, ' +
 				'then re-reviewed automatically after the fixes.',
+			reviewScopeExplain:
+				'“Code only” covers front-end, back-end, script and config files in almost every language and extension (.ts/.py/.go/.java/.rs/.sql/Dockerfile…). ' +
+				'README, Word/PDF, spreadsheets, images and design files do not trigger a review. “Everything” reviews whatever was written this turn.',
+			triggerExplain:
+				'A review starts when both hold: the main agent has finished its turn (the session goes idle), and this turn has unreviewed changes. ' +
+				'It does not matter whether the main agent or a subagent wrote the code, and a re-review only looks at whether anything changed.',
+			modelIdHint: 'Empty = follow the model this session is using; the catalog default is only used when the session model cannot be read.',
+			dispatchExplain: 'The plugin dispatches a separate session on the model chosen here (provider: spawn, no shared context, not a fork).',
 		};
 
 		return {
@@ -1289,10 +1326,13 @@ window.__ModuleLoader__.load({
 				);
 				// 会话头部工具栏：就在「对话 / 轨迹 / 上下文」这条标签行的右侧、对话的上方。
 				// order 取 45，排在背景任务/子 agent 那组图标之前，位置稳定不跳。
+				// 和 `Section` 一样包一层 `t`：头部槽位并不保证注入 `t`，直接塞裸组件时
+				// `props?.t ?? ((key) => key)` 会把 `entryIdle` / `roundOf` 这些 key 原样显示。
+				const Entry = (props) => h(GateEntry, { ...props, t });
 				ctx.slots.inject('conversation.session.header.utilities', () =>
 					ctx.slots.register(
 						{ name: 'conversation.session.header.utilities', id: 'review-gate-entry', order: 45, label: () => t('nav'), locale: NS },
-						GateEntry,
+						Entry,
 					),
 				);
 			},

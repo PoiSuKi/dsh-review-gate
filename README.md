@@ -212,7 +212,24 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.31（当前交付版）
+### 0.1.32（当前交付版）
+
+- **P1-1 观察点改成 `tools/result`**：宿主文档写明「最终结果看 `tools/result`，`tools/post-execute` 只用于改写结果」。原来挂在 post-execute 上读 `result.isError`，那一刻拿到的还是中间态，失败的 `edit` / `apply_patch` 会被记成本轮改动，凭空多派一轮审查再白烧一轮复审。新增 `isFailedResult(result)`，`{isError:true}`、`Error` 实例、`{error}`、`{ok:false}` 四种形态都算失败。
+- **P1-2 头部入口补 `t` 兜底**：`conversation.session.header.utilities` 不保证注入 `t`，之前直接塞 `GateEntry`，`props?.t ?? (key) => key` 会让按钮和浮层显示 `entryIdle` / `roundOf` 这类裸 key。现在和设置页一致，注册前包一层 `Entry = (props) => h(GateEntry, { ...props, t })`。
+- **P2-1 中止按阶段分开处理**：已派出审查员后再点中止，半截输出会以同一个 reason 冒进 catch；旧代码一律当「准备阶段中止」抹平，连历史轮次都不写。现在用「已登记但还没派出（`inflight` 尚未写入）」判定，只有真正在准备阶段才走豁免分支，其余交给 `finalizeRound` 记一条 `aborted`。
+- **P2-2 失败补丁的部分落地**：`apply_patch` 是「遇错即停、不回滚」，多文件补丁第 2 个文件失败时第 1 个已经写入。失败分支现在仍解析补丁路径，用 mtime 认 2 分钟内落地的文件照常入闸，日志写「补丁已部分落地：记录了 N 个文件」。
+- **P2-3 `+++` 内容行不再误判成路径**：补丁里新增行以 `+` 开头，源码 `++ counter` 变成 `+++ counter` 会被当成文件。改为只有紧跟在 `--- a/…` 之后的 `+++` 才采信，并补了单测。
+- **P2-4 淘汰闸门时排除预备期**：`pending` 已登记但 `inflight` 还没写入的那一瞬间，闸门可能被挤掉，正在跑的一轮结果会写进一个已不在表里的对象。淘汰条件补 `!pending.has(...)`。
+- **P2-5 不再为每个空闲会话建空闸门**：`onAgentStatus` 先判 `gates.has(id)`，没有就返回。没有写入就没有 dirty / scopeStat / findings，提前返回不会漏路径；设置页也不会被一堆「待命」卡片占满。
+- **P2-6 状态落盘瘦身**：`serializeGate` 只保留恢复所需字段（findings 留 id/severity/status/file/line/title 与 300 字 detail，records 只留轮次与结论），不再把每轮报告全文序列化 —— `touch()` 一轮几十次，主线程上的 `JSON.stringify` 体积直接决定卡顿。
+- **P2-7 设置页 4 段说明文字接入 i18n**：`reviewScopeExplain` / `triggerExplain` / `modelIdHint` / `dispatchExplain` 四个键进 zh 与 en 词典，英文界面不再中英混排。
+- **P2-8 审查范围列表换行生效**：`gate.scope.join('\n')` 的容器补 `whiteSpace: 'pre-wrap'`，几十个文件不再挤成一行。
+- **P2-9 `fix-i18n-zh.cjs` 认 `msg(t, …)`**：正则从 `msg(tx, …)` 放宽到 `(?:tx|t)`，`Findings` / `ReportPeek` 里的兜底文案以后也会被提升进 zh 词典。
+- **P2-10 `bump.cjs` 先写完所有 tmp 再统一 rename**：原来四个文件逐个「写 tmp 立即 rename」，第 2 个失败就留下版本号不一致的半套文件。
+- **P2-11 注释与实现对齐**：`DATA_DIR` 注释里「最后退回插件目录」那一级实际不存在，改成三级真实回退说明。
+- 测试：`node --check` 双文件通过，`node --test` 20/20（新增 `isFailedResult` 与 `+++` 守卫两组用例）。
+
+### 0.1.31
 
 - **设置页英文回潮的真正原因**：宿主的取词是「当前语言缺这个键，就去另一门语言里找」。上一版补齐了 `zh-CN` / `en-US` 注册与裸 key 兜底，但 `zh` 词典里仍缺 29 个键（`toggleEnabled`、`toggleTeam`、`scopeAny`、`reviewCode`… 全是后来用 `msg(tx, key, '中文兜底')` 加的），这些键在 `zh` 里查不到就落到 `en`，于是同一页上「开关」「触发条件」是中文，复选框文字和下拉选项是英文。
 - **修复**：把 `client.js` 里 35 处 `msg(tx, 'key', '中文兜底')` 的兜底文案提升为正式词条，`zh` 词典从 65 键补到 94 键，与 `en` 完全对称（脚本 `_probe/fix-i18n-zh.cjs`，幂等：已存在的键不重复插入，写入走 `.tmp` + rename）。

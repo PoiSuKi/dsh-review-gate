@@ -35,8 +35,9 @@ import { DEFAULT_PROMPT, RECHECK_BLOCK, REPORT_CONTRACT } from './prompt-default
  * **不能放插件目录**。装新版本时 `plugin_manager` 会整份替换
  * `node_modules/dsh-review-gate`，写在里面的状态文件连同一轮待审清单一起消失——
  * 这本身也是「改完代码插件没反应」的一个来源。改为放在 profile 下的
- * `.dsh-review-gate/`（`DSH_PROFILE_DIR` 由宿主注入），退回用户目录，
- * 最后才退回插件目录（只读安装时的兜底）。
+ * `.dsh-review-gate/`（`DSH_PROFILE_DIR` 由宿主注入），读不到就退回
+ * `DSH_HOME/review-gate`，再退回用户目录下的 `.dsh/review-gate`。
+ * 三级都不落在插件目录里 —— 装在只读位置时插件本来也写不进去。
  */
 const DATA_DIR = (() => {
 	// 宿主进程里 `DSH_PROFILE_DIR` 不一定注入，`DSH_HOME` 更可靠（两者都指向 .dsh 树）。
@@ -197,6 +198,19 @@ function isWriteTool(name) {
 	return /(?:^|[_-])(?:write|edit|patch)(?:_file)?$/u.test(name);
 }
 
+/**
+ * `tools/result` 给出的最终结果里，「这次调用失败」的几种形态都要认。
+ * 规范形态是 `{ isError: true }`；工具直接抛错时可能给 Error 实例或 `{ error }`，
+ * 只比 `isError` 会把这些当成成功，把压根没落地的写入记成本轮改动。
+ */
+function isFailedResult(result) {
+	if (!result || typeof result !== 'object') return false;
+	if (result instanceof Error) return true;
+	if (result.isError === true) return true;
+	if (result.error !== undefined && result.error !== null) return true;
+	return result.ok === false;
+}
+
 /** 每轮最多带进提示词的文件数，防止提示词爆炸。 */
 const MAX_PROMPT_FILES = 40;
 
@@ -212,6 +226,9 @@ const CAPACITY_MAX_WAIT_MS = 90 * 1000;
 
 /** 两轮之间最小间隔：主 agent 改完后可能连续触发多次 idle。 */
 const RECHECK_COOLDOWN_MS = 15 * 1000;
+
+/** 失败补丁里「刚落地」的判定窗口：apply_patch 报错时，前面的文件可能已经写入。 */
+const LANDED_WINDOW_MS = 2 * 60 * 1000;
 
 /** 目录/状态保留上限（内存）。 */
 const MAX_GATES = 40;
@@ -829,22 +846,43 @@ function isCodeFile(file) {
 const PATCH_PATH_PATTERNS = [
 	/^\*\*\* (?:Add|Update|Delete) File:[ \t]*(.+?)[ \t]*$/gmu,
 	/^\*\*\* Move to:[ \t]*(.+?)[ \t]*$/gmu,
-	/^\+\+\+[ \t]+(?:b\/)?(.+?)[ \t]*$/gmu,
 	/^diff --git a\/(.+?) b\//gmu,
 	/^Index:[ \t]+(.+?)[ \t]*$/gmu,
 ];
 
-/** 从补丁文本里抽出被改写的文件路径；`/dev/null` 之类忽略。 */
+/**
+ * 从补丁文本里抽出被改写的文件路径；`/dev/null` 之类忽略。
+ *
+ * `+++` 行不能像别的标记那样直接正则扫：补丁里**新增的内容行**本来就以 `+` 开头，
+ * 源码里一行 `++ counter` 在补丁里就是 `+++ counter`，会被当成一个叫 `counter`
+ * 的文件。所以 `+++ b/…` 只有紧跟在 `--- a/…` 之后才采信。
+ */
 function extractPatchPaths(text) {
 	const paths = new Set();
+	const add = (value) => {
+		const trimmed = String(value ?? '').trim();
+		if (trimmed.length === 0 || trimmed.length > 400) return;
+		if (trimmed === '/dev/null' || trimmed === 'dev/null') return;
+		paths.add(trimmed);
+	};
 	for (const pattern of PATCH_PATH_PATTERNS) {
 		pattern.lastIndex = 0;
 		for (const match of String(text).matchAll(pattern)) {
-			const value = (match[1] ?? '').trim();
-			if (value.length === 0 || value.length > 400) continue;
-			if (value === '/dev/null' || value === 'dev/null') continue;
-			paths.add(value);
+			add(match[1]);
 		}
+	}
+	let sawMinus = false;
+	for (const line of String(text).split(/\r?\n/u)) {
+		if (/^---[ \t]+\S/u.test(line)) {
+			sawMinus = true;
+			continue;
+		}
+		if (/^\+\+\+[ \t]+/u.test(line)) {
+			if (sawMinus) add(line.replace(/^\+\+\+[ \t]+(?:b\/)?/u, ''));
+			sawMinus = false;
+			continue;
+		}
+		if (line.length > 0 && !line.startsWith(' ')) sawMinus = false;
 	}
 	return [...paths];
 }
@@ -1091,8 +1129,10 @@ function createEngine(ctx) {
 			if (gates.size > MAX_GATES) {
 				// 只淘汰空闸门：待审改动、上一轮问题、正在跑的轮次、用户按下的「中止」
 				// 都是不能丢的状态，宁可临时超过上限。
+				// `pending`（预备期：解析模型 / 等并发位）也要算进来：那一刻 inflight 还没写入，
+				// 淘汰掉闸门会让正在跑的这一轮把结果写进一个已经不在表里的对象，findings 全丢。
 				const victim = [...gates.values()]
-					.filter((item) => item.rootSessionId !== rootSessionId && item.dirty.size === 0 && item.findings.length === 0 && !inflight.has(item.rootSessionId) && !item.holdUntilManual)
+					.filter((item) => item.rootSessionId !== rootSessionId && item.dirty.size === 0 && item.findings.length === 0 && !inflight.has(item.rootSessionId) && !pending.has(item.rootSessionId) && !item.holdUntilManual)
 					.sort((a, b) => a.updatedAt - b.updatedAt)[0];
 				if (victim) gates.delete(victim.rootSessionId);
 			}
@@ -1182,6 +1222,23 @@ function createEngine(ctx) {
 
 	let persistTimer;
 
+	/**
+	 * 落盘只保留「重载后能接上」所需的最小集合。
+	 * 报告全文留在内存与 `reports/*.txt` 里，状态文件里没必要塞几十万字的
+	 * detail / suggestion —— `touch()` 一轮会被调用几十次，去抖后仍是主线程上
+	 * 的 JSON.stringify + writeFileSync，体积直接决定卡顿。
+	 */
+	const slimFinding = (item) => ({
+		id: item?.id,
+		severity: item?.severity,
+		status: item?.status,
+		file: item?.file,
+		line: item?.line,
+		title: item?.title,
+		detail:
+			typeof item?.detail === 'string' && item.detail.length > 300 ? `${item.detail.slice(0, 300)}…` : item?.detail,
+	});
+
 	const serializeGate = (gate) => ({
 		rootSessionId: gate.rootSessionId,
 		phase: gate.phase,
@@ -1196,7 +1253,7 @@ function createEngine(ctx) {
 		scope: gate.scope,
 		scopeStat: [...(gate.scopeStat ?? new Map())],
 		failStreak: gate.failStreak ?? 0,
-		findings: gate.findings,
+		findings: (gate.findings ?? []).map(slimFinding),
 		counts: gate.counts,
 		blockOn: gate.blockOn,
 		maxRounds: gate.maxRounds,
@@ -1212,9 +1269,18 @@ function createEngine(ctx) {
 		updatedAt: gate.updatedAt,
 		// 只留最近几轮：报告全文（reports）不进状态文件，几万字一份，重载后靠 UI 按需取。
 		records: (gate.records ?? []).slice(-MAX_RECORDS_PER_GATE).map((record) => ({
-			...record,
+			id: record.id,
+			round: record.round,
+			at: record.at,
+			verdict: record.verdict,
+			counts: record.counts,
+			stopReason: record.stopReason,
+			error: record.error,
+			nonBlockingOnly: record.nonBlockingOnly === true,
+			carried: record.carried ?? 0,
+			// 报告全文不落盘：需要原文时按 reviewId 去 `reports/<id>.txt` 取。
 			reports: [],
-			reportChars: record.reportChars ?? (record.reports ?? []).reduce((sum, text) => sum + String(text ?? '').length, 0),
+			reportChars: Array.isArray(record.reports) ? record.reports.map((text) => String(text ?? '').length) : [],
 		})),
 	});
 
@@ -1878,7 +1944,10 @@ function createEngine(ctx) {
 			// 以前它一路走到 `finalizeRound` 的失败分支 —— failStreak+1、phase='failed'、
 			// lastError 写着「审查在准备阶段被中止」，连点三次还会提示「请换模型」；
 			// 而 `maybeDispatch` 里那段专门为用户中止写的豁免分支永远走不到。
-			if (/被中止|用户中止/u.test(message)) {
+			// 只有「还没派出任何审查员」才算预备期中止。已经派出去之后再点中止，
+			// 半截输出会以同一个 reason 冒到 catch —— 那次是一条真实的 aborted 记录，
+			// 该走下面的 `finalizeRound`（phase=failed + 历史轮次），不能在这里被抹平。
+			if (activations.length === 0 && /被中止|用户中止/u.test(message)) {
 				gate.phase = phaseBefore;
 				gate.lastError = undefined;
 				touch(gate);
@@ -1965,6 +2034,8 @@ function createEngine(ctx) {
 
 	const maybeDispatch = (gate, options = {}) => {
 		if (inflight.has(gate.rootSessionId)) return;
+		/** 预备期：已登记要审，但还没真正派出审查员（`inflight` 要等模型解析完才写）。 */
+		const isPreparing = () => pending.has(gate.rootSessionId) && !inflight.has(gate.rootSessionId);
 		const prefs = readPrefs(ctx);
 		if (!prefs.enabled && !options.force) return;
 		if (gate.dirty.size === 0 && gate.findings.length === 0 && !options.force) return;
@@ -1980,10 +2051,13 @@ function createEngine(ctx) {
 			if (userAbort) {
 				// 预备期 `runReview` 还没写过 `reviewing`，原 phase 仍然有效 —— 在这里改
 				// 反而会造出「首轮还没跑过却显示待修改」，并把上一轮真实的失败原因抹掉。
-				gate.lastError = undefined;
-				touch(gate);
-				pushLog('审查在准备阶段被用户中止，待审改动保留（需要时手动「立即审查」）');
-				return;
+				// 判据同 `runReview`：只有一名审查员都没派出去时，这条中止才属于「准备阶段」。
+				if (isPreparing()) {
+					gate.lastError = undefined;
+					touch(gate);
+					pushLog('审查在准备阶段被用户中止，待审改动保留（需要时手动「立即审查」）');
+					return;
+				}
 			}
 			gate.phase = 'failed';
 			gate.lastError = message;
@@ -2010,6 +2084,20 @@ function createEngine(ctx) {
 		// 把它们记成「本轮改动」会凭空触发审查，awaiting-fix 阶段还会白烧一轮复审，
 		// 连续几次就走到 blocked，而代码其实一行没动。
 		if (failed) {
+			// `apply_patch` 是「按顺序执行、遇到第一个失败即停、不回滚」：多文件补丁里
+			// 第 2 个文件 hunk 不匹配时，第 1 个文件其实已经写进磁盘了。整体当成
+			// 「没有文件被改动」会静默漏掉这批改动 —— 用 mtime 认一下谁刚落地。
+			const failedGate = gateOf(info.sessionId);
+			const landed = extractPaths(info.input).filter((file) => {
+				const stat = statOf(failedGate, file);
+				if (!stat) return false;
+				return Math.abs(now() - Number(stat.at)) <= LANDED_WINDOW_MS;
+			});
+			if (landed.length > 0) {
+				noteWrite(info.sessionId, landed);
+				pushLog(`工具 ${info.name} 报错退出，但补丁已部分落地：记录了 ${landed.length} 个文件`);
+				return;
+			}
 			const key = `${info.name}!failed`;
 			if (!warnedTools.has(key)) {
 				warnedTools.add(key);
@@ -2598,16 +2686,20 @@ export function apply(ctx) {
 		'dsh-review-gate: efforts route',
 	);
 
-	// 写文件的工具：只做记录，结果/后续都原样放行。
+	// 写文件的工具：只做记录，不参与任何结果改写。
+	//
+	// 观察点必须是 `tools/result`（宿主文档的定义是「Observe the frozen, lossless-JSON
+	// final outcome」），而不是 `tools/post-execute` —— 后者是**结果改写**的瀑布流，
+	// 那一刻拿到的 result 还是中间态，抛错工具是否以 `isError` 形态出现没有保证，
+	// 失败写入会被误记成本轮改动，凭空多派一轮审查、再白烧一轮复审。
 	ctx.effect(
 		() =>
-			ctx.on('tools/post-execute', (exec, result, next) => {
+			ctx.on('tools/result', (exec, result) => {
 				try {
-					engine.onToolExecuted(exec, Boolean(result?.isError));
+					engine.onToolExecuted(exec, isFailedResult(result));
 				} catch {
 					// 记录失败不影响工具本身。
 				}
-				return typeof next === 'function' ? next() : undefined;
 			}),
 		'dsh-review-gate: observe file writes',
 	);

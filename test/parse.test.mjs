@@ -127,6 +127,7 @@ const names = [
 	'mergeVerdict',
 	'carriedFindings',
 	'isWriteTool',
+	'isFailedResult',
 	'fileKey',
 ];
 const prelude = [
@@ -169,6 +170,7 @@ const {
 	mergeVerdict,
 	carriedFindings,
 	isWriteTool,
+	isFailedResult,
 	fileKey,
 	repairBareValues,
 } = scope;
@@ -435,4 +437,30 @@ test('fileKey：路径写法漂移不产生新键', () => {
 	assert.notEqual(fileKey('/abs/index.js', ''), want);
 	// POSIX 绝对路径与「同后缀的相对路径」是两份文件，前导 `/` 不能剥。
 	assert.notEqual(fileKey('/etc/x.js', '/home/u/proj'), fileKey('etc/x.js', '/home/u/proj'));
+});
+
+test('isFailedResult：失败写入的几种形态都要认出来', () => {
+	assert.equal(isFailedResult({ isError: true }), true);
+	assert.equal(isFailedResult(new Error('hunk 不匹配')), true);
+	assert.equal(isFailedResult({ error: 'EACCES' }), true);
+	assert.equal(isFailedResult({ ok: false }), true);
+	assert.equal(isFailedResult({ isError: false, content: [] }), false);
+	assert.equal(isFailedResult(undefined), false);
+	assert.equal(isFailedResult(null), false);
+});
+
+test('extractPatchPaths：+++ 内容行不会被当成文件路径', () => {
+	const patch = [
+		'*** Begin Patch',
+		'*** Update File: src/app.js',
+		'@@',
+		'-const a = 1;',
+		'++counter',
+		'*** End Patch',
+	].join('\n');
+	assert.deepEqual(extractPatchPaths(patch), ['src/app.js']);
+
+	// 正常 diff 头（--- a/ 紧跟 +++ b/）仍要认出来。
+	const diff = ['--- a/src/app.js', '+++ b/src/app.js', '@@'].join('\n');
+	assert.deepEqual(extractPatchPaths(diff), ['src/app.js']);
 });
