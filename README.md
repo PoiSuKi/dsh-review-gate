@@ -212,7 +212,15 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.30（当前交付版）
+### 0.1.31（当前交付版）
+
+- **设置页英文回潮的真正原因**：宿主的取词是「当前语言缺这个键，就去另一门语言里找」。上一版补齐了 `zh-CN` / `en-US` 注册与裸 key 兜底，但 `zh` 词典里仍缺 29 个键（`toggleEnabled`、`toggleTeam`、`scopeAny`、`reviewCode`… 全是后来用 `msg(tx, key, '中文兜底')` 加的），这些键在 `zh` 里查不到就落到 `en`，于是同一页上「开关」「触发条件」是中文，复选框文字和下拉选项是英文。
+- **修复**：把 `client.js` 里 35 处 `msg(tx, 'key', '中文兜底')` 的兜底文案提升为正式词条，`zh` 词典从 65 键补到 94 键，与 `en` 完全对称（脚本 `_probe/fix-i18n-zh.cjs`，幂等：已存在的键不重复插入，写入走 `.tmp` + rename）。
+- 保留上一版的 `zh-CN` / `en-US` 注册与 `t()` 兜底：前者防语言 id 不匹配，后者防未来新增键漏翻时把 key 直接印到界面上。
+- 服务端下发的运行数据（`lastError`、`log[].text`、`model.source`、供应商/模型 id）保持原样，不做客户端翻译 —— 它们是数据，不是界面文案。
+- `node --check client.js` 通过，`node --test` 18/18。
+
+### 0.1.30
 
 - **设置页「一半中文一半英文」修复**（用户报告）：`ctx.locale.register` 只注册了 `zh` / `en`，宿主按 `zh-CN` / `en-US` 取词条时取不到，裸 `t('cardModel')` 这类没有中文兜底的调用就把 key 原样印到界面上，而 `msg()` 覆盖的那部分显示中文。现在 `zh-CN` / `en-US` 与 `zh` / `en` 一并注册，并在 `t` 外再包一层：取不到、取到空串或取到 key 本身时一律退回中文词条，任何 key 都不会再裸露。
 - 推理等级下拉改用中文名（极低 / 低 / 中 / 高 / 极高 / 最高），「模型默认（…）」里的默认等级同样中文化，不再出现 `high` 与中文标签混排。
