@@ -130,6 +130,7 @@ const names = [
 	'isFailedResult',
 	'classifyAbort',
 	'fileKey',
+	'recheckFindings',
 ];
 const prelude = [
 	'SEVERITIES',
@@ -175,6 +176,7 @@ const {
 	classifyAbort,
 	fileKey,
 	repairBareValues,
+	recheckFindings,
 } = scope;
 
 const FENCE = String.fromCharCode(96, 96, 96);
@@ -476,4 +478,52 @@ test('classifyAbort：预备期中止不能被记成派遣失败', () => {
 	assert.equal(classifyAbort(false, '没有可用的审查模型'), 'error');
 	assert.equal(classifyAbort(true, '宿主并发已满'), 'error');
 	assert.equal(classifyAbort(false, undefined), 'error');
+});
+
+test('repairBareValues：title / suggestion 的裸值同样要补引号', () => {
+	// 真实事故（0.1.28）：审查员把 `detail` 的值写成裸字面量，整块 JSON 解析失败。
+	// 那时只修了 detail；title / suggestion 走的是同一条路径，必须有回归
+	// （第 22 轮 P2-3）。
+	const raw = [
+		'{',
+		'\t"verdict": "fail",',
+		'\t"findings": [',
+		'\t\t{ "id": "P1-1", "title": 标题里有冒号: 也不能裸着, "suggestion": 改成 map, "severity": "P1" }',
+		'\t]',
+		'}',
+	].join('\n');
+	const fixed = JSON.parse(repairBareValues(raw));
+	assert.equal(fixed.verdict, 'fail');
+	assert.equal(fixed.findings[0].title, '标题里有冒号: 也不能裸着');
+	assert.equal(fixed.findings[0].suggestion, '改成 map');
+	assert.equal(fixed.findings[0].severity, 'P1');
+});
+
+test('extractJsonBlock：候选上限内仍能找到结论（45 个围栏 / 450 个花括号）', () => {
+	const report = { verdict: 'fail', counts: { P0: 0, P1: 0, P2: 1 }, findings: [{ id: 'P2-1', severity: 'P2', title: 'x' }] };
+
+	// a) 结论前塞 45 个带 "findings" 字样的围栏块：修补上限是 40，
+	//    但围栏正文起点会先被预筛，结论块本身必须仍被解析出来。
+	const fences = Array.from({ length: 45 }, (_, index) => `\`\`\`json\n{"note":"findings ${index}"}\n\`\`\``).join('\n');
+	const withFences = `${fences}\n\`\`\`json\n${JSON.stringify(report)}\n\`\`\``;
+	assert.equal(extractJsonBlock(withFences)?.verdict, 'fail');
+
+	// b) 结论是文末裸 JSON，前面 450 组嵌套花括号：非围栏起点上限 400，
+	//    结论对象必须靠「顶层起点」豁免规则找回来。
+	const noise = Array.from({ length: 450 }, (_, index) => `片段${index} {"verdict":"not-a-report"}`).join('\n');
+	const tail = `\n${JSON.stringify(report)}`;
+	assert.equal(extractJsonBlock(`${noise}${tail}`)?.findings?.length, 1);
+});
+
+test('recheckFindings：长文本截断与全量退化', () => {
+	const long = { id: 'P1-1', severity: 'P1', status: 'open', file: 'a.js', line: 3, title: 't', detail: 'x'.repeat(2000), suggestion: 'y'.repeat(2000) };
+	const trimmed = recheckFindings([long]);
+	assert.equal(trimmed[0].detail.length, 300);
+	assert.equal(trimmed[0].suggestion.length, 300);
+
+	// 条数多到整段超预算时退化成只带定位字段，别再拼几十万字符进提示词。
+	const many = Array.from({ length: 120 }, (_, index) => ({ ...long, id: `P2-${index}`, detail: 'x'.repeat(300), suggestion: 'y'.repeat(300), title: 'z'.repeat(200) }));
+	const slim = recheckFindings(many);
+	assert.equal(slim.length, 120);
+	assert.equal('detail' in slim[0], false);
 });

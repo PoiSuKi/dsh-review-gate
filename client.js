@@ -91,7 +91,8 @@ window.__ModuleLoader__.load({
 
 		const labelStyle = {
 			fontSize: 12,
-			opacity: 0.72,
+			// 0.72 在浅色主题下对 12px 文字只有约 3.9:1，达不到 4.5:1（第 22 轮 P2-6）。
+			opacity: 0.85,
 			minWidth: 88,
 		};
 
@@ -117,7 +118,7 @@ window.__ModuleLoader__.load({
 			cursor: 'pointer',
 		};
 
-		const muted = { fontSize: 12, opacity: 0.68, lineHeight: 1.6 };
+		const muted = { fontSize: 12, opacity: 0.85, lineHeight: 1.6 };
 
 		async function request(path, init) {
 			const response = await fetch(path, {
@@ -146,7 +147,13 @@ window.__ModuleLoader__.load({
 				body: JSON.stringify(body ?? {}),
 			});
 
-		/** 每 ms 轮询一次；组件卸载即停。 */
+		/**
+		 * 每 ms 轮询一次；组件卸载即停。
+		 *
+		 * `setTimeout` 链而不是 `setInterval`：页签在后台时浏览器本来就会把定时器压到
+		 * 分钟级，但恢复可见的瞬间会把攒下的 tick 全放出来；用户切走去看别的窗口时
+		 * 也没必要每 1.5 秒问一次宿主（第 22 轮 P2-4）。
+		 */
 		function usePoll(load, ms) {
 			const [state, setState] = React.useState({ data: null, error: '' });
 			const run = React.useRef(load);
@@ -156,8 +163,12 @@ window.__ModuleLoader__.load({
 			run.current = load;
 			React.useEffect(() => {
 				let alive = true;
+				let timer;
 				const tick = async () => {
 					if (busy.current) return;
+					// 后台页签不轮询：看不见的进度条不该占宿主的请求与序列化预算。
+					const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+					if (hidden) return;
 					busy.current = true;
 					try {
 						const data = await run.current();
@@ -168,12 +179,25 @@ window.__ModuleLoader__.load({
 						busy.current = false;
 					}
 				};
-				tick();
-				const timer = setInterval(tick, ms);
+				const loop = () => {
+					if (!alive) return;
+					void tick().finally(() => {
+						if (alive) timer = setTimeout(loop, ms);
+					});
+				};
+				loop();
+				// 切回前台立刻补一次，不用等下一个间隔。
+				const onVisible = () => {
+					if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+					clearTimeout(timer);
+					loop();
+				};
+				if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
 				return () => {
 					alive = false;
 					busy.current = false;
-					clearInterval(timer);
+					clearTimeout(timer);
+					if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
 				};
 			}, [ms]);
 			return state;
@@ -233,10 +257,12 @@ window.__ModuleLoader__.load({
 
 		function Findings({ findings, t }) {
 			if (!Array.isArray(findings) || findings.length === 0) return null;
+			const LIMIT = 60;
+			const rest = findings.length - LIMIT;
 			return h(
 				'ul',
 				{ style: { margin: '4px 0 0', paddingLeft: 16, fontSize: 12, lineHeight: 1.7 } },
-				findings.slice(0, 60).map((item, index) =>
+				findings.slice(0, LIMIT).map((item, index) =>
 					h(
 						'li',
 						{ key: `${item.id}-${index}` },
@@ -251,6 +277,11 @@ window.__ModuleLoader__.load({
 						item.suggestion ? h('div', { style: { opacity: 0.7 } }, `${msg(t, 'suggestion', '建议')}：${item.suggestion}`) : null,
 					),
 				),
+				// 以前超过 60 条就直接截断，而上面的计数徽章仍是全量 —— 用户会以为
+				// 报告丢了条目（第 22 轮 P2-2，审查员 agent-35）。
+				rest > 0
+					? h('li', { style: { opacity: 0.75, listStyle: 'none', marginLeft: -12 } }, `${msg(t, 'moreFindings', '还有未显示的条目（按等级汇总见上方计数）')} ${rest}`)
+					: null,
 			);
 		}
 
@@ -508,6 +539,15 @@ window.__ModuleLoader__.load({
 						? h('div', { style: { fontSize: 12, color: '#c0392b', marginBottom: 8 } }, notice)
 						: null,
 					error && !data ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `${tx('readFailed')}${error}`) : null,
+					// 轮询失败但有旧数据：以前继续当新数据渲染，用户看到的是几分钟前的「进行中」。
+					error && data
+						? h('div', { style: { fontSize: 12, color: '#b9770e', marginBottom: 8 } }, `${msg(tx, 'staleData', '刷新失败，下面是上一次成功读取的结果')}：${error}`)
+						: null,
+					// stateFor 只投影最近 20 个闸门，超出的不会出现在这里 —— 不说的话
+					// 用户会以为别的会话没被审（第 22 轮 P2-4）。
+					Number(data?.gateTotal ?? 0) > gates.length
+						? h('div', { style: { ...muted, marginBottom: 8 } }, `${msg(tx, 'gateTotalMore', '还有会话的闸门未显示（只显示最近若干个）')} ${Number(data.gateTotal) - gates.length}/${gates.length}`)
+						: null,
 					gates.length === 0
 						? h('div', { style: muted }, tx('empty'))
 						: gates.map((gate) => h(GateCard, { key: gate.rootSessionId, gate, onRun, onAbort, t: tx })),
@@ -588,6 +628,11 @@ window.__ModuleLoader__.load({
 					{
 						type: 'button',
 						title: `${tx('title')} · ${phaseLabel(tx, phase)}${gate?.model ? ` · ${gate.model.provider}/${gate.model.model}` : ''}`,
+						// 弹出层是个覆盖全屏的对话框：状态与「能展开」都要能被读屏念出来，
+						// 不能只靠那个装饰圆点的颜色（第 22 轮 P2-5）。
+						'aria-haspopup': 'dialog',
+						'aria-expanded': open ? 'true' : 'false',
+						'aria-label': `${tx('title')} · ${phaseLabel(tx, phase)}`,
 						onClick: () => setOpen((value) => !value),
 						style: {
 							font: 'inherit',
@@ -606,8 +651,10 @@ window.__ModuleLoader__.load({
 							whiteSpace: 'nowrap',
 						},
 					},
-					h('span', { style: { width: 7, height: 7, borderRadius: 999, background: info.color, opacity: phase === 'idle' ? 0.45 : 1 } }),
+					h('span', { 'aria-hidden': 'true', style: { width: 7, height: 7, borderRadius: 999, background: info.color, opacity: phase === 'idle' ? 0.45 : 1 } }),
 					(suffix === '' ? tx('entryIdle') : `${tx('entryIdle')} ${suffix}`),
+					// 状态不再只靠颜色：文字里带上阶段名，色盲 / 读屏用户一样能判断。
+					phase === 'idle' ? null : h('span', { style: { opacity: 0.8 } }, `· ${phaseLabel(tx, phase)}`),
 				),
 				open
 					? h(GateModal, {
@@ -634,6 +681,7 @@ window.__ModuleLoader__.load({
 			const tx = t;
 			const [settings, setSettings] = React.useState(null);
 			const [error, setError] = React.useState('');
+			const [loading, setLoading] = React.useState(true);
 			const [notice, setNotice] = React.useState('');
 			const [busy, setBusy] = React.useState(false);
 			const [draft, setDraft] = React.useState(null);
@@ -644,22 +692,28 @@ window.__ModuleLoader__.load({
 
 			const progress = usePoll(() => request('/api/review-gate/state'), 2000);
 
-			React.useEffect(() => {
-				let alive = true;
-				request('/api/review-gate/settings')
+			// 抽成可重试的加载函数：读失败时以前只把错误塞进 `error`，表单照样渲染，
+			// 下拉框全空、保存按钮还能点，用户完全不知道此刻编辑的是空值（第 22 轮 P2-1）。
+			const loadSettings = React.useCallback(() => {
+				setLoading(true);
+				setError('');
+				return request('/api/review-gate/settings')
 					.then((data) => {
-						if (!alive) return;
 						setSettings(data);
 						setDraft(data?.values?.prompt ?? '');
 						setRoundsDraft(String(data?.values?.maxRounds ?? 3));
 					})
 					.catch((error2) => {
-						if (alive) setError(error2?.message ?? String(error2));
+						setError(error2?.message ?? String(error2));
+					})
+					.finally(() => {
+						setLoading(false);
 					});
-				return () => {
-					alive = false;
-				};
 			}, []);
+
+			React.useEffect(() => {
+				void loadSettings();
+			}, [loadSettings]);
 
 			const values = settings?.values ?? {};
 			// 服务端值变了（别处改设置 / 保存后被钳制）就同步草稿，避免输入框显示旧值。
@@ -750,8 +804,23 @@ window.__ModuleLoader__.load({
 					return (isZh ? (EFFORT_ZH_TEXT[raw.toLowerCase()] ?? raw) : raw);
 				};
 
-			if (!settings && !error) {
+			if (!settings && !error && loading) {
 				return h('div', { style: { ...card, fontSize: 13 } }, msg(tx, 'loadingSettings', '正在读取审查设置…'));
+			}
+			// 读不到设置就别渲染表单：空的下拉框 + 可点的保存按钮会诱导用户
+			// 用空值覆盖掉磁盘上的真实配置（第 22 轮 P2-1）。
+			if (!settings && error) {
+				return h(
+					'div',
+					{ style: { ...card, fontSize: 13 } },
+					h('div', { style: { fontWeight: 600, marginBottom: 6 } }, t('title')),
+					h('div', { style: { fontSize: 12, color: '#c0392b', marginBottom: 10 } }, msg(tx, 'readFailed', '读取失败') + error),
+					h(
+						'button',
+						{ type: 'button', style: buttonStyle, onClick: () => void loadSettings() },
+						msg(tx, 'retry', '重试'),
+					),
+				);
 			}
 
 			return h(
@@ -760,7 +829,7 @@ window.__ModuleLoader__.load({
 				h(
 					'div',
 					{},
-					h('div', { style: { fontSize: 15, fontWeight: 600 } }, t('title')),
+					h('h2', { style: { fontSize: 15, fontWeight: 600, margin: 0 } }, t('title')),
 					h('div', { style: { ...muted, marginTop: 4 } }, t('intro')),
 				),
 				error ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, error) : null,
@@ -769,7 +838,7 @@ window.__ModuleLoader__.load({
 				h(
 					'div',
 					{ style: card },
-					h('div', { style: { fontWeight: 600 } }, tx('cardSwitch')),
+					h('h3', { style: { fontWeight: 600, fontSize: 13, margin: 0 } }, tx('cardSwitch')),
 					h(
 						'label',
 						{ style: { ...row, cursor: 'pointer' } },
@@ -796,7 +865,7 @@ window.__ModuleLoader__.load({
 				h(
 					'div',
 					{ style: card },
-					h('div', { style: { fontWeight: 600 } }, tx('cardTrigger')),
+					h('h3', { style: { fontWeight: 600, fontSize: 13, margin: 0 } }, tx('cardTrigger')),
 					h(
 						'div',
 						{ style: row },
@@ -859,7 +928,7 @@ window.__ModuleLoader__.load({
 				h(
 					'div',
 					{ style: card },
-					h('div', { style: { fontWeight: 600 } }, tx('cardModel')),
+					h('h3', { style: { fontWeight: 600, fontSize: 13, margin: 0 } }, tx('cardModel')),
 					h(
 						'div',
 						{ style: row },
@@ -939,7 +1008,7 @@ window.__ModuleLoader__.load({
 				h(
 					'div',
 					{ style: card },
-					h('div', { style: { fontWeight: 600 } }, tx('cardRules')),
+					h('h3', { style: { fontWeight: 600, fontSize: 13, margin: 0 } }, tx('cardRules')),
 					h(
 						'div',
 						{ style: row },
@@ -1191,6 +1260,10 @@ window.__ModuleLoader__.load({
 				'必须保留 {{reportContract}}（或等价结尾 json 块），插件靠它读 verdict 与 P0/P1 计数判定闸门是否放行。',
 			promptChars: '当前',
 			promptCharsUnit: '字符。',
+			'moreFindings': "还有未显示的条目（按等级汇总见上方计数）",
+			'staleData': "刷新失败，下面是上一次成功读取的结果",
+			'gateTotalMore': "还有会话的闸门未显示（只显示最近若干个）",
+			'retry': "重试",
 		};
 
 		const en = {
@@ -1306,6 +1379,11 @@ window.__ModuleLoader__.load({
 				'Keep {{reportContract}} (or an equivalent trailing JSON block); the plugin reads verdict and the P0/P1 counts from it to decide whether to let the delivery through. ',
 			promptChars: 'Currently',
 			promptCharsUnit: 'characters.',
+			'retry': 'Retry',
+			savedReviewScope: 'Review scope saved',
+			staleData: 'Refresh failed — showing the last successful result',
+			moreFindings: 'More findings not shown (counts above cover all)',
+			gateTotalMore: 'More session gates not shown (latest ones only)',
 		};
 
 		return {

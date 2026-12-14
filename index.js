@@ -26,10 +26,6 @@ import { fileURLToPath } from 'node:url';
 import { DEFAULT_PROMPT, RECHECK_BLOCK, REPORT_CONTRACT } from './prompt-default.mjs';
 
 /**
- * 本地流水账：插件在 Host 进程里跑，UI 的 `/api/review-gate/*` 需要浏览器鉴权，
- * 排障时（尤其是「为什么没触发」）直接看这个文件最快。超过 512KB 就整份重写。
- */
-/**
  * 数据目录：流水账与闸门状态都放这里。
  *
  * **不能放插件目录**。装新版本时 `plugin_manager` 会整份替换
@@ -544,7 +540,14 @@ function repairBareValues(text) {
 		// 只有「`}` 后面紧跟 `,` / `}` / 结尾」才算值的结束。
 		let end = valueFrom;
 		while (end < text.length) {
-			if (text[end] === ',' && text[end + 1] === '"') break;
+			// 分隔既可能是 `,"next"`，也可能是 `, "next"` / `,\n\t"next"`：
+			// 真实报告里审查员常在同一行写两个键，只认紧贴的 `,"` 会把后面的
+			// `"suggestion": …` 一起吞进裸值，补完引号仍然解析失败（第 22 轮 P2-3）。
+			if (text[end] === ',') {
+				let look = end + 1;
+				while (look < text.length && (text[look] === ' ' || text[look] === '\t' || text[look] === '\n' || text[look] === '\r')) look += 1;
+				if (text[look] === '"') break;
+			}
 			if (text[end] === '}') {
 				let look = end + 1;
 				while (look < text.length && /\s/u.test(text[look])) look += 1;
@@ -628,9 +631,24 @@ function extractJsonBlock(text) {
 	// 没有围栏的裸 JSON 报告走不到上面的围栏分支，值没加引号时同样要能救回来。
 	// 这里补一轮有上限（40 个候选）的修补尝试：每个候选都要做一次全文切片 + 改写，
 	// 不设上限就等于把刚压掉的 O(n²) 请回来。只有含 `"findings"` 的候选才值得试。
+	// 廉价预筛（键名位置）必须在切片之前：`sliceBalancedObject` 从起点扫到配平为止，
+	// 一份 47 万字符、带 1.8 万个左花括号的报告会因此被切成 1.8 万次、同步阻塞主线程
+	// 287ms。先把候选起点按「身后 2000 字符内有没有结论键名」筛一遍，只有通过
+	// 预筛的才真正切片，并把 40 次上限记在切片次数上（第 21 轮 P2-1）。
+	const keyHits = [];
+	for (const key of ['"findings"', '"verdict"']) {
+		for (let at = text.indexOf(key); at >= 0; at = text.indexOf(key, at + 1)) keyHits.push([at, key.length]);
+	}
+	const keyNear = (start) => {
+		for (const [at] of keyHits) {
+			if (at >= start && at < start + 2000) return true;
+		}
+		return false;
+	};
 	let repairedTries = 0;
 	for (const start of ordered) {
 		if (repairedTries >= 40) break;
+		if (!keyNear(start)) continue;
 		const candidate = sliceBalancedObject(text, start);
 		if (!candidate || candidate.length < 40 || !candidate.includes('"findings"')) continue;
 		repairedTries += 1;
@@ -988,25 +1006,47 @@ function resolveAgent(agents, sessionId) {
 	return undefined;
 }
 
+/**
+ * 复审提示词里的「上一轮问题清单」：只带核对必需的字段，长文本各截 300 字。
+ * 条目多到整段超预算时退化成「只有 id / 等级 / 文件 / 行号 / 标题」，
+ * 由审查员按上一轮报告自行翻查完整描述。
+ */
+function recheckFindings(list) {
+	const trimmed = list.slice(0, 120).map((item) => ({
+		id: item.id,
+		severity: item.severity,
+		status: item.status,
+		file: item.file,
+		line: item.line,
+		title: item.title,
+		detail: String(item.detail ?? '').slice(0, 300),
+		suggestion: String(item.suggestion ?? '').slice(0, 300),
+	}));
+	if (JSON.stringify(trimmed).length <= 60000) return trimmed;
+	return list.slice(0, 120).map((item) => ({
+		id: item.id,
+		severity: item.severity,
+		status: item.status,
+		file: item.file,
+		line: item.line,
+		title: item.title,
+	}));
+}
+
 /** 渲染提示词。 */
 function renderPrompt({ template, reviewId, round, previousFindings, cwd, files, focus }) {
 	const fileList = files.length > 0 ? files.map((file) => `- ${file}`).join('\n') : '（插件未捕获到具体文件，见下方检索指引）';
 	const scopeHint = files.length > 0
 		? ''
 		: '插件没有拿到文件清单，请自己定位本轮改动：先 `git status --porcelain` / `git diff --stat`，没有 git 就按最近修改时间（如 `ls -lt`）找，然后只审查你定位到的这些文件，并在报告里写出你实际审了哪些文件。';
+	// 上一轮问题清单要截断：`detail` / `suggestion` 各可达 2000 字符、条数上限 120，
+	// 原样渲染进提示词能有几十万字符，团队模式下还要乘 3 —— 超出上下文或撞 max-tokens
+	// 后本轮直接按失败处理、dirty 不消费，连试 3 次就自动停（第 21 轮 P2-3）。
+	// 落盘那边早就用 `slimFinding` 截到 300，这里对齐同一口径。
 	const recheck = Array.isArray(previousFindings) && previousFindings.length > 0
 		? RECHECK_BLOCK
 			.replaceAll('{{prevRound}}', String(Math.max(1, round - 1)))
-			.replaceAll('{{previousFindings}}', JSON.stringify(previousFindings.map((item) => ({
-				id: item.id,
-				severity: item.severity,
-				status: item.status,
-				file: item.file,
-				line: item.line,
-				title: item.title,
-				detail: item.detail,
-				suggestion: item.suggestion,
-			})), null, 2))
+			.replaceAll('{{previousFindings}}', JSON.stringify(recheckFindings(previousFindings), null, 2))
 		: '';
 	const mode = recheck.length > 0 ? '复审' : '首轮全量审查';
 	const modeLine = recheck.length > 0
@@ -1290,6 +1330,12 @@ function createEngine(ctx) {
 			error: record.error,
 			nonBlockingOnly: record.nonBlockingOnly === true,
 			carried: record.carried ?? 0,
+			// 历史轮次的问题清单也要落盘：以前只留 counts，插件一重载，
+			// 设置页里「历史轮次」就只剩一行计数，点开来没有任何条目，
+			// 用户会以为审查没做事（第 22 轮 P2-7）。条数按 60 截断，
+			// 每份报告最多 120 条，全量塞进状态文件会把 state.json 撑到几 MB。
+			findings: (record.findings ?? []).slice(0, 60).map(slimFinding),
+			team: record.team === true,
 			// 报告全文不落盘：需要原文时按 reviewId 去 `reports/<id>.txt` 取。
 			reports: [],
 			reportChars: Array.isArray(record.reports) ? record.reports.map((text) => String(text ?? '').length) : [],
@@ -1455,9 +1501,14 @@ function createEngine(ctx) {
 			: Array.isArray(rawProviders?.providers)
 				? rawProviders.providers
 				: [];
+		// 并行拉，别串行 N+1：缓存 60 秒过期一次，设置页 GET /settings 与派遣前的
+		// `resolveRoute` 都要走这里，串行时耗时随供应商数量线性叠加（第 21 轮 P2-4）。
+		const modelLists = await Promise.all(
+			providers.map((provider) => settle(() => llm.listModels(provider.id), [], `读取 ${provider.id} 的模型列表`)),
+		);
 		const rows = [];
-		for (const provider of providers) {
-			const rawModels = await settle(() => llm.listModels(provider.id), [], `读取 ${provider.id} 的模型列表`);
+		for (const [index, provider] of providers.entries()) {
+			const rawModels = modelLists[index];
 			const models = Array.isArray(rawModels) ? rawModels : Array.isArray(rawModels?.models) ? rawModels.models : [];
 			rows.push({
 				id: provider.id,
@@ -1943,6 +1994,10 @@ function createEngine(ctx) {
 			});
 		} catch (error) {
 			const message = error?.message ?? String(error);
+			// 告诉外层「这次已经派出过审查员」。`finally` 里的 `inflight.delete` 一定先于
+			// 异常冒到 `dispatch` 的 catch，所以外层拿 `inflight.has(id)` 问「派没派出去」
+			// 永远得到 false —— 第 19、20、21 三轮审查都指着这条（第 22 轮 P2-1）。
+			if (error && typeof error === 'object') error.reviewDispatched = activations.length > 0;
 			// 先记下「抛错之前是不是已经中止」，再决定要不要 abort：下面要主动 abort 一次，
 			// 之后再看 `signal.aborted` 就恒为真，`startActivation` 抛出的真实原因
 			// （provider 不认这个模型 / 模型不可用）会被记成「用户中止」，排障方向全错。
@@ -2053,8 +2108,9 @@ function createEngine(ctx) {
 		} catch (error) {
 			// 中止的判定必须在这里做：`finally` 一执行 `pending` 就没了，
 			// 外面的 catch 再去问「是不是还在预备期」永远得到 false（第 20 轮 P2-1）。
-			// 此刻 `pending` 仍持有 id，`inflight` 有没有登记就是「派没派出去」的准确答案。
-			if (classifyAbort(inflight.has(id), error?.message ?? String(error)) === 'preparing') {
+			// 判据用 `runReview` 抛错时挂上的 `reviewDispatched`（真实情况是「有没有派出
+			// 审查员」），不能问 `inflight.has(id)` —— 它的 finally 先删，恒为 false。
+			if (classifyAbort(error?.reviewDispatched === true, error?.message ?? String(error)) === 'preparing') {
 				pushLog('审查在准备阶段被用户中止，待审改动保留（需要时手动「立即审查」）');
 				return;
 			}
@@ -2166,20 +2222,22 @@ function createEngine(ctx) {
 			reviewerIds.delete(String(info.id));
 			return;
 		}
-		const root = rootSessionOf(String(info.parentSessionId));
-		const gate = gateOf(root);
 		// 重载期间失去父级的子会话会自建闸门：这里把它名下的改动搬回根闸门，别让它们留在
 		// 一个再也不会有人 idle 的会话上。
 		const childId = String(info.id);
-		if (!reviewerIds.has(childId)) parents.delete(childId);
+		parents.delete(childId);
 		const childGate = gates.get(childId);
-		if (childGate && childId !== root) {
-			for (const file of childGate.dirty) addDirty(gate, file);
-			if (childGate.fromSubagent) gate.fromSubagent = true;
-			if (childGate.dirty.size > 0) gate.dirtyAt = Math.max(gate.dirtyAt, childGate.dirtyAt);
-			gates.delete(childId);
-			pushLog(`把 ${childGate.dirty.size} 个误记到子会话的改动搬回主会话闸门`);
-		}
+		// 子会话名下根本没有闸门 → 这个子 agent 没写过（或被判为没写）文件：只读调研、
+		// 别的插件派的 agent 都属于这一类。先 `gateOf(root)` 再判的话，每次都会给主会话
+		// 建一张 dirty 为空、phase 停在 idle 的「待命」卡片，攒满 40 张挤掉真正在跑的闸门
+		// （第 22 轮 P2-2）。
+		if (!childGate || childId === root) return;
+		const gate = gateOf(rootSessionOf(String(info.parentSessionId)));
+		for (const file of childGate.dirty) addDirty(gate, file);
+		if (childGate.fromSubagent) gate.fromSubagent = true;
+		if (childGate.dirty.size > 0) gate.dirtyAt = Math.max(gate.dirtyAt, childGate.dirtyAt);
+		gates.delete(childId);
+		pushLog(`把 ${childGate.dirty.size} 个误记到子会话的改动搬回主会话闸门`);
 		touch(gate);
 		// 不在这里派发：等主 agent 这一轮结束（它可能还要接着改），避免审到半成品。
 		if (gate.dirty.size > 0) pushLog('子 agent 完成写入，等主 agent 本轮结束后审查');
@@ -2319,6 +2377,9 @@ function createEngine(ctx) {
 			},
 			inflight: [...inflight.keys()],
 			log: log.slice(-MAX_LOG),
+			// 只投影前 20 个闸门（`MAX_GATES` 是 40），不告诉前端总数的话，
+			// 被挤掉的会话在设置页里凭空消失，用户会以为插件没记录（第 21 轮 P2-4）。
+			gateTotal: scoped.length,
 			gates: scoped.slice(0, 20).map((gate) => ({
 				rootSessionId: gate.rootSessionId,
 				phase: gate.phase,
@@ -2341,7 +2402,20 @@ function createEngine(ctx) {
 				holdUntilManual: gate.holdUntilManual === true,
 				stateFile: STATE_FILE,
 				scopeStatSize: gate.scopeStat ? gate.scopeStat.size : 0,
-				findings: gate.findings,
+				// 实时清单也要投影：`normalizeFindings` 允许 detail/suggestion 各 2000 字符、
+				// 最多 120 条，头部入口 1.5 秒一次、设置页 2 秒一次的轮询都原样拿走它，
+				// 一轮长报告就能把每次轮询抬到几百 KB，而且每次都在宿主主线程上同步
+				// JSON.stringify（第 21 轮 P2-2）。`detail` 留 600 字够 UI 展示。
+				findings: gate.findings.map((item) => ({
+					id: item.id,
+					severity: item.severity,
+					status: item.status,
+					file: item.file,
+					line: item.line,
+					title: item.title,
+					detail: typeof item.detail === 'string' ? item.detail.slice(0, 600) : undefined,
+					previous: item.previous,
+				})),
 				records: gate.records.slice(-MAX_RECORDS_PER_GATE).map((record) => ({
 					id: record.id,
 					round: record.round,
