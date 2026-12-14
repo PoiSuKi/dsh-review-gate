@@ -5,7 +5,7 @@
  * 只在 profile 的解析链里成立，源码目录直接 import 会解析失败。所以按源码文本切出
  * 纯函数再求值——和插件在宿主里的运行路径无关，只测算法本身。
  *
- *   npm test          → node --test test/
+ *   npm test          → node --test
  *   node test/parse.test.mjs
  */
 import assert from 'node:assert/strict';
@@ -39,7 +39,52 @@ function slice(source, name) {
 		assert.ok(close > 0, `${name} 的参数表没有闭合`);
 		from = source.indexOf('{', close);
 	} else {
-		from = source.slice(decl).search(/[[({]/u) + decl;
+		// 表达式体：`=` 之后跳过空白；以 `/` 开头就是正则字面量，不能按括号配平切。
+		const eq = source.indexOf('=', decl);
+		let cursor = eq + 1;
+		while (cursor < source.length && /\s/u.test(source[cursor])) cursor += 1;
+		from = source[cursor] === '/' ? cursor : source.slice(decl).search(/[[({]/u) + decl;
+		// 箭头函数 `const f = (a, b) => { ... }`：参数表自己会先配平到 0，
+		// 得跳过 `=>`，否则切出来只剩一行参数表。
+		if (source[from] === '(') {
+			let depth = 0;
+			let close = -1;
+			for (let i = from; i < source.length; i += 1) {
+				if (source[i] === '(') depth += 1;
+				else if (source[i] === ')') {
+					depth -= 1;
+					if (depth === 0) {
+						close = i;
+						break;
+					}
+				}
+			}
+			const arrow = close > 0 ? source.slice(close + 1).match(/^\s*=>\s*/u) : null;
+			if (arrow) from = close + 1 + arrow[0].length;
+		}
+	}
+	// 正则字面量（`const RE = /a(b)/gu;`）里的小括号、引号都不该参与括号配平。
+	if (source[from] === '/') {
+		let inClass = false;
+		let escaped = false;
+		for (let i = from + 1; i < source.length; i += 1) {
+			const ch = source[i];
+			if (escaped) {
+				escaped = false;
+				continue;
+			}
+			if (ch === '\\') {
+				escaped = true;
+				continue;
+			}
+			if (ch === '[') inClass = true;
+			else if (ch === ']') inClass = false;
+			else if (ch === '/' && !inClass) {
+				const semi = source.indexOf(';', i);
+				return source.slice(decl, semi + 1);
+			}
+		}
+		throw new Error(`${name} 的正则字面量没有闭合`);
 	}
 	let depth = 0;
 	let quote = '';
@@ -65,8 +110,31 @@ function slice(source, name) {
 	throw new Error(`${name} 没有闭合`);
 }
 
-const names = ['sliceBalancedObject', 'looksLikeReport', 'roundErrorText', 'extractJsonBlock', 'parseBlockOn', 'isCodeFile', 'extractPatchPaths'];
-const prelude = ['SEVERITIES', 'CODE_EXTENSIONS', 'CODE_BARE_NAMES', 'PATCH_PATH_PATTERNS'].map((name) => `${slice(SOURCE, name)};`).join('\n');
+const names = [
+	'sliceBalancedObject',
+	'looksLikeReport',
+	'roundErrorText',
+	'extractJsonBlock',
+	'parseBlockOn',
+	'isCodeFile',
+	'extractPatchPaths',
+	'extractPaths',
+	'normalizeFindings',
+	'countOpen',
+];
+const prelude = [
+	'SEVERITIES',
+	'CODE_EXTENSIONS',
+	'CODE_BARE_NAMES',
+	'PATCH_PATH_PATTERNS',
+	'PATH_KEYS',
+	'PATH_LIST_KEYS',
+	'PATCH_TEXT_KEYS',
+	'INLINE_PATH_PATTERN',
+	'clampInt',
+]
+	.map((name) => `${slice(SOURCE, name)};`)
+	.join('\n');
 const body = names.map((name) => slice(SOURCE, name)).join('\n');
 // isCodeFile 用到 `basename`，切片求值时补一个等价实现（只做路径最后一段）。
 const basename = (value) => String(value).replaceAll('\\', '/').split('/').filter(Boolean).pop() ?? '';
@@ -77,6 +145,9 @@ const {
 	isCodeFile,
 	extractPatchPaths,
 	roundErrorText,
+	extractPaths,
+	normalizeFindings,
+	countOpen,
 } = scope;
 
 const FENCE = String.fromCharCode(96, 96, 96);
@@ -150,4 +221,31 @@ test('roundErrorText：中止 / 截断 / 拒答不再甩锅给提示词', () => 
 	assert.match(roundErrorText({ verdict: 'unparsed', stopReason: 'error', reportChars: [120] }), /reportContract/u);
 	assert.match(roundErrorText({ verdict: 'unknown', stopReason: 'error', reportChars: [] }), /没有返回任何内容/u);
 	assert.equal(roundErrorText({ verdict: 'pass', stopReason: 'completed', reportChars: [10] }), undefined);
+});
+
+test('extractPaths：JSON 字符串 / 数组 / 补丁文本都要取到', () => {
+	assert.deepEqual(extractPaths('{"file_path":"a/b.ts"}'), ['a/b.ts']);
+	assert.deepEqual(extractPaths({ files: ['x.py', { path: 'y.go' }] }), ['x.py', 'y.go']);
+	assert.ok(extractPaths({ input: '*** Begin Patch\n*** Update File: p/q.js\n*** End Patch' }).includes('p/q.js'));
+	// 字符串里的内联 JSON（工具参数被序列化过）走兜底正则。
+	assert.deepEqual(extractPaths('调用 write_file：{"path":"src/z.ts"}'), ['src/z.ts']);
+	// 非对象、空串不该造出路径。
+	assert.deepEqual(extractPaths(undefined), []);
+	assert.deepEqual(extractPaths({ path: '   ' }), []);
+});
+
+test('normalizeFindings / countOpen：严重度过滤、默认 open、fixed 不计', () => {
+	const out = normalizeFindings([{ severity: 'p1', file: 'a.ts' }, { severity: 'P9' }, null, 'x']);
+	assert.equal(out.length, 1);
+	assert.equal(out[0].severity, 'P1');
+	assert.equal(out[0].status, 'open');
+	assert.deepEqual(countOpen(out), { P0: 0, P1: 1, P2: 0 });
+	assert.deepEqual(countOpen([{ severity: 'P1', status: 'fixed' }, { severity: 'P0', status: 'unverified' }]), {
+		P0: 1,
+		P1: 0,
+		P2: 0,
+	});
+	// line 钳制 + 上限 120 条。
+	assert.equal(normalizeFindings([{ severity: 'P2', line: -5 }])[0].line, 0);
+	assert.equal(normalizeFindings(Array.from({ length: 200 }, () => ({ severity: 'P2' }))).length, 120);
 });

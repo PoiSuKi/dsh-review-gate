@@ -1242,7 +1242,6 @@ function createEngine(ctx) {
 		const controller = new AbortController();
 		inflight.set(gate.rootSessionId, { controller, reviewId });
 		gate.phase = 'reviewing';
-		gate.isRecheck = isRecheck;
 		gate.blockOn = prefs.blockOn;
 		gate.maxRounds = prefs.maxRounds;
 		gate.updatedAt = now();

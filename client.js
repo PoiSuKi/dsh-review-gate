@@ -43,6 +43,17 @@ window.__ModuleLoader__.load({
 
 		const SEVERITY_COLOR = { P0: '#c0392b', P1: '#c76a00', P2: '#5b6b7b' };
 
+		/**
+		 * 阶段文案走 i18n：字典里没有该 key 时退回内置中文标签。
+		 * `t` 缺失（老版本槽位没传）时同样退回，绝不让界面显示 `phase.idle`。
+		 */
+		function phaseLabel(t, phase) {
+			const key = `phase.${phase ?? 'unknown'}`;
+			const text = t ? t(key) : key;
+			if (typeof text === 'string' && text.length > 0 && text !== key) return text;
+			return PHASE[phase]?.label ?? String(phase ?? '');
+		}
+
 		const card = {
 			border: '1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,.22))',
 			borderRadius: 10,
@@ -184,8 +195,8 @@ window.__ModuleLoader__.load({
 			);
 		}
 
-		function PhaseBadge({ phase }) {
-			const info = PHASE[phase] ?? { label: phase ?? '未知', color: '#8a8f98' };
+		function PhaseBadge({ phase, t }) {
+			const info = PHASE[phase] ?? { color: '#8a8f98' };
 			return h(
 				'span',
 				{
@@ -198,7 +209,7 @@ window.__ModuleLoader__.load({
 						border: `1px solid ${info.color}`,
 					},
 				},
-				info.label,
+				phaseLabel(t, phase),
 			);
 		}
 
@@ -275,7 +286,7 @@ window.__ModuleLoader__.load({
 				h(
 					'div',
 					{ style: row },
-					h(PhaseBadge, { phase: gate?.phase }),
+					h(PhaseBadge, { phase: gate?.phase, t: tx }),
 					h('span', { style: { fontSize: 12, opacity: 0.7 } }, `${gate?.round ?? 0}/${gate?.maxRounds ?? 3} ${tx('roundOf')}`),
 					h(Counts, { counts: gate?.counts }),
 					h('span', { style: { fontSize: 11, opacity: 0.5 } }, `${tx('updated')} ${fmtTime(gate?.updatedAt)}`),
@@ -287,7 +298,7 @@ window.__ModuleLoader__.load({
 							style: buttonStyle,
 							onClick: () => onRun?.(gate?.rootSessionId, false),
 							disabled: running || Boolean(gate?.inflight),
-							title: gate?.inflight ? '审查进行中，等这一轮结束' : undefined,
+							title: gate?.inflight ? tx('inflightHint') : undefined,
 						},
 						tx('run'),
 					),
@@ -297,7 +308,7 @@ window.__ModuleLoader__.load({
 							style: buttonStyle,
 							onClick: () => onRun?.(gate?.rootSessionId, true),
 							disabled: running || Boolean(gate?.inflight),
-							title: gate?.inflight ? '审查进行中，等这一轮结束' : undefined,
+							title: gate?.inflight ? tx('inflightHint') : undefined,
 						},
 						tx('reset'),
 					),
@@ -310,7 +321,7 @@ window.__ModuleLoader__.load({
 				),
 				gate?.lastError ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `${tx('lastError')}：${gate.lastError}`) : null,
 				gate?.holdUntilManual
-					? h('div', { style: { fontSize: 12, color: '#b7791f' } }, '已按「中止」暂停：不会自动派遣，点「立即审查」继续。')
+					? h('div', { style: { fontSize: 12, color: '#b7791f' } }, tx('held'))
 					: null,
 				Array.isArray(gate?.scope) && gate.scope.length > 0
 					? h(
@@ -937,16 +948,17 @@ window.__ModuleLoader__.load({
 						'div',
 						{ style: row },
 						h('span', { style: { fontWeight: 600, flex: 1 } }, tx('cardProgress')),
-						h('span', { style: muted }, `每 2 秒刷新 · ${fmtTime(progress.data?.serverTime)}`),
+						h('span', { style: muted }, `${tx('refreshEvery')} · ${fmtTime(progress.data?.serverTime)}`),
 					),
-					progress.error && !progress.data ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `进度读取失败：${progress.error}`) : null,
+					progress.error && !progress.data ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `${tx('readFailed')}${progress.error}`) : null,
 					(progress.data?.gates ?? []).length === 0
-						? h('div', { style: muted }, '还没有审查记录。主 agent 派出子 agent 写代码并结束本轮后，这里会出现第一条。')
+						? h('div', { style: muted }, tx('emptyGates'))
 						: (progress.data?.gates ?? []).map((gate) =>
 							h(GateCard, {
 								key: gate.rootSessionId,
 								gate,
 								running: busy,
+								t: tx,
 								onRun: (sessionId, reset) => {
 									void runFromSettings(sessionId, reset);
 								},
@@ -959,7 +971,7 @@ window.__ModuleLoader__.load({
 						? h(
 							'details',
 							{},
-							h('summary', { style: { ...muted, cursor: 'pointer' } }, '插件事件日志'),
+							h('summary', { style: { ...muted, cursor: 'pointer' } }, tx('pluginLog')),
 							h(
 								'div',
 								{ style: { ...muted, fontFamily: 'ui-monospace, monospace', marginTop: 6 } },
@@ -1000,6 +1012,18 @@ window.__ModuleLoader__.load({
 			entryIdle: '审查',
 			noSession: '这个入口没拿到会话 id，请到「设置 → 交付前审查」的审查进度区触发。',
 			empty: '这个会话还没有审查记录。主 agent 写完代码、本轮结束后会自动开始第一轮审查；也可以点下面的按钮手动跑一轮。',
+			inflightHint: '审查进行中，等这一轮结束',
+			held: '已按「中止」暂停：不会自动派遣，点「立即审查」继续。',
+			refreshEvery: '每 2 秒刷新',
+			readFailed: '进度读取失败：',
+			emptyGates: '还没有审查记录。主 agent 写完代码、本轮结束后这里会出现第一条。',
+			pluginLog: '插件事件日志',
+			'phase.idle': '待命',
+			'phase.reviewing': '审查中',
+			'phase.awaiting-fix': '待修改',
+			'phase.passed': '已放行',
+			'phase.blocked': '已阻塞',
+			'phase.failed': '失败',
 			intro:
 				'派出子 agent 写完代码后，插件用下面选定的模型**另派一个独立会话**做代码审查（逻辑/功能/安全/BUG/UI 全量），' +
 				'按 P0/P1/P2 分级回传给当前会话的 agent；主 agent 改完、本轮结束自动复审，直到没有阻断问题或到达轮数上限。' +
@@ -1035,6 +1059,18 @@ window.__ModuleLoader__.load({
 			entryIdle: 'Review',
 			noSession: 'This entry did not receive a session id. Trigger it from Settings → Pre-delivery review.',
 			empty: 'No review record in this session yet. The first round starts automatically when a turn ends after code was written; you can also start one manually below.',
+			inflightHint: 'A review is running; wait for this round to finish',
+			held: 'Paused by “Abort”: nothing is dispatched automatically. Use “Review now” to continue.',
+			refreshEvery: 'refreshed every 2s',
+			readFailed: 'Could not read progress: ',
+			emptyGates: 'No review record yet. The first entry appears after the main agent finishes a turn that changed files.',
+			pluginLog: 'Plugin event log',
+			'phase.idle': 'Idle',
+			'phase.reviewing': 'Reviewing',
+			'phase.awaiting-fix': 'Awaiting fixes',
+			'phase.passed': 'Passed',
+			'phase.blocked': 'Blocked',
+			'phase.failed': 'Failed',
 			intro:
 				'After a subagent writes code, the plugin dispatches a separate review agent on the model selected below ' +
 				'(independent context, not a fork). Findings are graded P0/P1/P2 and delivered back to the session agent, ' +

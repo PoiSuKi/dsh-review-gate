@@ -212,7 +212,15 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.13（当前交付版）
+### 0.1.14（当前交付版）
+
+- **P0：`npm test` 自己就是坏的**。脚本写成 `node --test test/`，Node ≥ 22 把位置参数当「文件或通配符」而不是目录，`test/` 被当入口模块加载，直接 `Error: Cannot find module …\test`（exit 1）。任何照 README 跑 `npm test` 的人都会看到失败——包括审查闸门自己。改成 `node --test`（自动发现 `*.test.mjs`），实测 8/8 通过。
+- **P1：设置页的进度卡片漏传 `t`**。`SettingsSection` 里 `h(GateCard, { … })` 没带 `t`，`GateCard` 的 `tx = t ?? ((key) => key)` 退化成恒等函数，于是设置页每张卡片显示成 `1/3 roundOf`、`updated 16:20`、按钮 `run` / `reset`、`model：notDispatched`。头部浮层传了 `t`，同一个组件一处正常一处坏。现在补上。
+- **阶段徽章接 i18n**：`PHASE` 是模块常量、拿不到 `t`，新增 `phaseLabel(t, phase)` 按 `phase.*` 取值，字典缺失时退回内置中文；`PhaseBadge` 接收 `t`，徽章的 title、`inflightHint`、「已按中止暂停」、设置页进度区的四条文案（刷新节奏 / 读取失败 / 空态 / 事件日志）也一并走 `tx()`。
+- **删掉死状态 `gate.isRecheck`**：只写不读，不在 `serializeGate`、不参与判定、重载后消失，留着只会让后来者以为它参与状态机（`runReview` 内用的是同名局部变量）。
+- **测试补到 8 组**：新增 `extractPaths`（JSON 字符串 / `files` 数组 / 补丁文本 / 内联 JSON / 空值）与 `normalizeFindings` + `countOpen`（严重度过滤、`status` 默认 `open`、`line` 钳制、120 条上限、`fixed` 不计数）。切源码的辅助函数本身也修了两处：正则字面量要按 `/.../flags` 扫描（不能按括号配平，`(?:` 会把它当表达式开头截断），箭头函数的参数表配平后要跳过 `=>`。
+
+### 0.1.13
 
 - **P1：连续失败计数真的会累加了**。`dispatch()` 在调用 `finalizeRound` 之前先执行 `gate.failStreak = 0`，而失败分支里紧接着 `+1` —— 于是「模型持续不吐 JSON」这条最常见的失败路径永远停在 1，`failStreak >= 3` 的自动暂停从来没生效过，每轮空闲都会重烧一次（单轮最长 20 分钟，团队模式 ×3）。现在删掉这行，清零只发生在成功分支。
 - **失败原因不再一律甩锅给提示词**：`roundErrorText()` 按 `stopReason` 分支 —— `aborted`「审查员在给出结论前被结束」、`max-tokens`「输出被截断，可调大上限或换更大上下文的模型」、`refusal`「审查员拒绝了本次审查」；只有正常结束却没吐 JSON 时才提示 `{{reportContract}}`。记录里的 `stopReason` 也保留真实值，不再被改写成 `'error'`。团队模式下取第一个非 `completed` 的原因，避免被后一个正常结束的审查员冲掉。
