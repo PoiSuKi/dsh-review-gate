@@ -31,6 +31,17 @@ window.__ModuleLoader__.load({
 
 		const NS = 'review-gate';
 
+		// DSH 的推理等级 id 是固定的英文标识，界面中文时换成中文名。
+		const EFFORT_ZH_TEXT = {
+			minimal: '极低',
+			low: '低',
+			medium: '中',
+			high: '高',
+			xhigh: '极高',
+			max: '最高',
+			none: '无',
+		};
+
 		/** 阶段文案与配色。 */
 		const PHASE = {
 			idle: { label: '待命', color: '#8a8f98' },
@@ -714,13 +725,26 @@ window.__ModuleLoader__.load({
 					setBusy(false);
 				}
 			};
-			const abortFromSettings = async (sessionId) => {
-				try {
-					await postJson('/api/review-gate/abort', { sessionId });
-				} catch (error2) {
-					setError(error2?.message ?? String(error2));
-				}
-			};
+				const abortFromSettings = async (sessionId) => {
+					try {
+						await postJson('/api/review-gate/abort', { sessionId });
+					} catch (error2) {
+						setError(error2?.message ?? String(error2));
+					}
+				};
+
+				// 推理等级的 id 是英文（low / medium / high / xhigh …），宿主给的 name 往往也是英文。
+				// 中文界面下补一份中文名，避免设置页里冒出 `high` 这种词和中文标签混排。
+				const isZh = t('nav') === zh.nav;
+				const effortText = (item) => {
+					const zhName = EFFORT_ZH_TEXT[String(item?.id ?? '').toLowerCase()];
+					const name = item?.name ?? item?.id ?? '';
+					return isZh && zhName ? zhName : name;
+				};
+				const effortName = (id) => {
+					const raw = String(id ?? '');
+					return (isZh ? (EFFORT_ZH_TEXT[raw.toLowerCase()] ?? raw) : raw);
+				};
 
 			if (!settings && !error) {
 				return h('div', { style: { ...card, fontSize: 13 } }, msg(tx, 'loadingSettings', '正在读取审查设置…'));
@@ -877,8 +901,8 @@ window.__ModuleLoader__.load({
 									void save({ reasoningEffort: event.target.value }, msg(tx, 'savedEffort', '推理等级已保存'));
 								},
 							},
-							[h('option', { key: '', value: '' }, efforts.length > 0 ? `${msg(tx, 'modelDefault', '模型默认')}${effortNote ? `（${effortNote}）` : ''}` : msg(tx, 'noEffort', '该模型没有可调等级'))].concat(
-								efforts.map((item) => h('option', { key: item.id, value: item.id }, item.name ?? item.id)),
+							[h('option', { key: '', value: '' }, efforts.length > 0 ? `${msg(tx, 'modelDefault', '模型默认')}${effortNote ? `（${effortName(effortNote)}）` : ''}` : msg(tx, 'noEffort', '该模型没有可调等级'))].concat(
+								efforts.map((item) => h('option', { key: item.id, value: item.id }, effortText(item))),
 							),
 						),
 						h('span', { style: muted }, modelRow ? `模型 id：${modelRow.id}` : '留空 = 跟随本会话正在用的模型；读不到会话模型时才退回目录首项'),
@@ -1212,10 +1236,21 @@ window.__ModuleLoader__.load({
 						ctx.locale.register(NS, {
 							zh,
 							en,
+							// 宿主的语言 id 可能是 `zh-CN` / `en-US`：只注册 `zh` / `en` 时，
+							// 绑定取不到词条，裸 `t('cardModel')` 就会把 key 当文案显示出来 ——
+							// 页面上一半中文（`msg()` 的中文兜底）一半英文（裸露的 key），
+							// 正是用户看到的样子。两种写法都注册，别赌宿主用哪一种。
+							'zh-CN': zh,
+							'en-US': en,
 						}),
 					'dsh-review-gate: dictionaries',
 				);
-				const t = ctx.locale.bind(NS);
+				const raw = ctx.locale.bind(NS);
+				// 兜一层：任何取不到的 key 都退回中文词条，绝不让 `someKey` 直接露在界面上。
+				const t = (key) => {
+					const value = raw(key);
+					return typeof value === 'string' && value.length > 0 && value !== key ? value : (zh[key] ?? key);
+				};
 				const Section = (props) => h(SettingsSection, { ...props, t });
 				ctx.slots.inject('settings.section', () =>
 					ctx.slots.register(

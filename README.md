@@ -212,7 +212,14 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.29（当前交付版）
+### 0.1.30（当前交付版）
+
+- **设置页「一半中文一半英文」修复**（用户报告）：`ctx.locale.register` 只注册了 `zh` / `en`，宿主按 `zh-CN` / `en-US` 取词条时取不到，裸 `t('cardModel')` 这类没有中文兜底的调用就把 key 原样印到界面上，而 `msg()` 覆盖的那部分显示中文。现在 `zh-CN` / `en-US` 与 `zh` / `en` 一并注册，并在 `t` 外再包一层：取不到、取到空串或取到 key 本身时一律退回中文词条，任何 key 都不会再裸露。
+- 推理等级下拉改用中文名（极低 / 低 / 中 / 高 / 极高 / 最高），「模型默认（…）」里的默认等级同样中文化，不再出现 `high` 与中文标签混排。
+- `client.js` 的 `EFFORT_ZH_TEXT` 常量集中维护等级中文名；`effortText(item)` / `effortName(id)` 两个小工具负责渲染，英文界面仍显示宿主提供的原名。
+- `node --check` 双文件通过，`node --test` 18/18。
+
+### 0.1.29
 
 新一轮复审（P0 0 / P1 0 / P2 8，通过）逐条修复。
 
