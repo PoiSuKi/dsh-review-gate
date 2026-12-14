@@ -126,6 +126,7 @@ const names = [
 	'mergeVerdict',
 	'carriedFindings',
 	'isWriteTool',
+	'fileKey',
 ];
 const prelude = [
 	'SEVERITIES',
@@ -139,13 +140,16 @@ const prelude = [
 	'clampInt',
 	'WRITE_TOOLS',
 	'NOT_FILE_TOOLS',
+	'fileKey',
 ]
 	.map((name) => `${slice(SOURCE, name)};`)
 	.join('\n');
 // UNVERIFIED_PREFIX 是纯字面量：slice() 对「等号右边没有括号」的 const 会走表达式分支
 // 取巧失败（search 返回 -1），把后面整段代码一起切进来，导致 SEVERITIES 重复声明。
-// 手写一份等价常量即可，测试关心的只是前缀文案本身。
-const UNVERIFIED_PREFIX = '复审报告未提及该条，按未修处理。';
+// 但不能手抄副本 —— 文案改了测试照样绿，而 `carriedBlocking` 的判定跟着真实文案走。
+// 用正则从源码直接取值，仍不依赖 slice()。
+const UNVERIFIED_PREFIX = SOURCE.match(/const UNVERIFIED_PREFIX = '([^']+)';/u)?.[1];
+assert.ok(UNVERIFIED_PREFIX, 'index.js 里找不到 UNVERIFIED_PREFIX 字面量');
 const body = names.map((name) => slice(SOURCE, name)).join('\n');
 const preludeText = `${prelude}\nconst UNVERIFIED_PREFIX = ${JSON.stringify(UNVERIFIED_PREFIX)};`;
 // isCodeFile 用到 `basename`，切片求值时补一个等价实现（只做路径最后一段）。
@@ -165,6 +169,7 @@ const {
 	mergeVerdict,
 	carriedFindings,
 	isWriteTool,
+	fileKey,
 } = scope;
 
 const FENCE = String.fromCharCode(96, 96, 96);
@@ -352,4 +357,32 @@ test('isWriteTool：写文件判定认别名，不把 todo_write / 浏览器输�
 	for (const name of ['todo_write', 'todo_read', 'schedule_edit', 'schedule_create', 'memory_write', 'read_file', 'browser_type', 'bash', 'read']) {
 		assert.equal(isWriteTool(name), false, name);
 	}
+	// 宿主会给工具名加前缀（`dsh_apply_patch` 就存在），排除名单只精确匹配时
+	// `dsh_todo_write` 会落到后缀正则，`target:'memory'` 又进待审清单。
+	for (const name of ['dsh_todo_write', 'dsh_schedule_edit', 'x_memory_write']) {
+		assert.equal(isWriteTool(name), false, name);
+	}
+});
+
+test('carriedFindings：同一文件里编号被复用，靠行号/标题区分', () => {
+	// 审查范围常常只有一两个大文件（本项目就是 index.js 单个文件），审查员每轮都从
+	// P1-1 重排。只比 id+file 会把「同一文件的新问题复用了 P1-1」当成旧问题已核对。
+	const previous = [{ id: 'P1-1', severity: 'P1', file: 'index.js', line: 581, title: '旧问题A', status: 'open' }];
+	const reused = carriedFindings(previous, [{ id: 'P1-1', severity: 'P1', file: 'index.js', line: 1600, title: '全新的问题' }]);
+	assert.equal(reused.length, 1, '同一文件里换了行号和标题，旧问题必须补录');
+	// 行号因编辑漂移 3 行以内仍算同一条；标题相同也算。
+	assert.equal(carriedFindings(previous, [{ id: 'P1-1', severity: 'P1', file: 'index.js', line: 583, title: '别的标题' }]).length, 0);
+	assert.equal(carriedFindings(previous, [{ id: 'P1-1', severity: 'P1', file: 'index.js', line: 900, title: '旧问题A' }]).length, 0);
+});
+
+test('fileKey：路径写法漂移不产生新键', () => {
+	const cwd = 'D:/DSH WORK/dsh-review-gate';
+	const want = fileKey('index.js', cwd);
+	assert.equal(fileKey('./index.js', cwd), want);
+	assert.equal(fileKey('index.js'.replaceAll('/', '\\'), cwd), want);
+	assert.equal(fileKey('D:/DSH WORK/dsh-review-gate/index.js', cwd), want);
+	assert.equal(fileKey('D:\\DSH WORK\\dsh-review-gate\\index.js', cwd), want);
+	// cwd 之外的文件不能被折叠成同名相对路径。
+	assert.notEqual(fileKey('D:/other/index.js', cwd), want);
+	assert.notEqual(fileKey('/abs/index.js', ''), want);
 });

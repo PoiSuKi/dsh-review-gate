@@ -176,7 +176,11 @@ const WRITE_TOOLS = new Set([
 const NOT_FILE_TOOLS = new Set(['todo_write', 'todo_read', 'todo_list', 'schedule_edit', 'schedule_create', 'schedule_view', 'schedule_list', 'memory_write']);
 
 function isWriteTool(name) {
-	if (NOT_FILE_TOOLS.has(name)) return false;
+	// 排除名单必须先剥掉前缀再比：宿主会给工具加前缀（`dsh_apply_patch`），只做精确匹配
+	// 时 `dsh_todo_write` / `x_todo_write` 会落到下面的后缀正则，`target:'memory'`
+	// 这种非文件参数就又被当成待审文件。
+	const bare = String(name ?? '').replace(/^[a-z0-9]+_/u, '');
+	if (NOT_FILE_TOOLS.has(name) || NOT_FILE_TOOLS.has(bare)) return false;
 	if (WRITE_TOOLS.has(name)) return true;
 	return /(?:^|[_-])(?:write|edit|patch)(?:_file)?$/u.test(name);
 }
@@ -573,23 +577,55 @@ function mergeVerdict({ parsedOk, openCount, blockingCount, anyFail }) {
 }
 
 /**
+ * 文件的「比较键」，模块级纯函数：`pathKey()` 与复审核对共用同一套归一化，
+ * 否则同一份文件在两处会被判成两个键（`./a/b.js` / `D:\cwd\a\b.js` / `a\b.js`）。
+ */
+function fileKey(file, cwd) {
+	let out = String(file ?? '').trim().replaceAll('\\', '/').replace(/^\.\//u, '');
+	if (out.startsWith('//?/')) out = out.slice(4);
+	const base = String(cwd ?? '').replaceAll('\\', '/').replace(/\/+$/u, '');
+	if (base && out.toLowerCase().startsWith(`${base.toLowerCase()}/`)) out = out.slice(base.length + 1);
+	// 盘符**一律保留**：位于 cwd 内的绝对路径上一行已经剥掉前缀（不会走到这里），
+	// 相对路径本来就没有盘符。曾经在「盘符与 cwd 同盘」时剥掉盘符，于是
+	// `D:/other/x.js`（cwd 之外的真实文件）与相对路径 `other/x.js`
+	// （实为 `D:/DSH WORK/other/x.js`）归一成同一个键：后写入的那个被 addDirty
+	// 当成重复项静默丢弃，永远不进提示词、也永远不会被审。
+	const hasDrive = /^[A-Za-z]:[/\\]/u.test(out);
+	if (!hasDrive) out = out.replace(/^\/+/u, '');
+	// 大小写只在 Windows 语义下折叠。Linux / macOS 上 `src/Utils.js` 与 `src/utils.js`
+	// 是两个不同文件，一律小写会把后写入的那个当重复项丢掉。
+	const foldCase = process.platform === 'win32' || hasDrive;
+	return foldCase ? out.toLowerCase() : out;
+}
+
+/**
  * 复审核对：上一轮哪些问题这一轮没被点名。
  * 「点名」不能只比对 id —— 审查员每轮从 P1-1 重新编号是常见行为，编号一旦被新问题
- * 复用，旧问题会被当成「已提到」静默丢弃：既不补录成 unverified，也没标 fixed，
- * 成功分支又用 record.findings 整体覆盖清单，那条 P1 就这么消失了。
- * 所以 id 必须与 file 一起对上（或显式带 previous）才算点名。
+ * 复用，旧问题会被当成「已提到」静默丢弃。所以 id 必须与文件一起对上，且**同文件内
+ * 复用编号**也要能分辨：审查范围常常只有一两个大文件，`P1-1` 在同一文件里反复被复用。
+ * 行号会随编辑漂移，所以行号差 ≤ 3 或标题一致就认作同一条；都不同则视为未点名。
  */
-function carriedFindings(previous, findings) {
-	const mentioned = new Set();
+function carriedFindings(previous, findings, cwd) {
+	const sameIssue = (item, old) => {
+		const hasLines = Number(item.line) > 0 && Number(old.line) > 0;
+		if (hasLines && Math.abs(Number(item.line) - Number(old.line)) <= 3) return true;
+		return String(item.title ?? '') === String(old.title ?? '');
+	};
+	const mentioned = new Map();
 	for (const item of findings) {
-		if (item.previous) mentioned.add(`prev:${item.previous}`);
-		if (item.id) mentioned.add(`id:${item.id}|${item.file ?? ''}`);
+		if (item.previous) mentioned.set(`prev:${item.previous}`, []);
+		if (!item.id) continue;
+		const key = `id:${item.id}|${fileKey(item.file, cwd)}`;
+		const rows = mentioned.get(key);
+		if (rows) rows.push(item);
+		else mentioned.set(key, [item]);
 	}
 	const carried = [];
 	for (const old of previous ?? []) {
 		if (old.status === 'fixed') continue;
 		if (mentioned.has(`prev:${old.id}`)) continue;
-		if (mentioned.has(`id:${old.id}|${old.file ?? ''}`)) continue;
+		const rows = mentioned.get(`id:${old.id}|${fileKey(old.file, cwd)}`);
+		if (rows?.some((item) => sameIssue(item, old))) continue;
 		// 每轮都没提到时不能反复前缀，否则设置页那条 detail 会越长越长。
 		const detail = old.detail?.startsWith(UNVERIFIED_PREFIX) ? old.detail : `${UNVERIFIED_PREFIX}${old.detail ?? ''}`.trim();
 		carried.push({ ...old, status: 'unverified', detail });
@@ -927,24 +963,8 @@ function createEngine(ctx) {
 	 * `\\?\D:\a\b.js` 等多种写法出现（apply_patch 用相对路径，子 agent 常写绝对路径），
 	 * 不去重就会在提示词里重复列出同一文件、占满 MAX_PROMPT_FILES 配额。
 	 */
-	const pathKey = (gate, file) => {
-		let out = String(file ?? '').trim().replaceAll('\\', '/').replace(/^\.\//u, '');
-		if (out.startsWith('//?/')) out = out.slice(4);
-		const base = String(gate?.cwd ?? '').replaceAll('\\', '/').replace(/\/+$/u, '');
-		if (base && out.toLowerCase().startsWith(`${base.toLowerCase()}/`)) out = out.slice(base.length + 1);
-		// 盘符**一律保留**：位于 cwd 内的绝对路径上一行已经剥掉前缀（不会走到这里），
-		// 相对路径本来就没有盘符。曾经在「盘符与 cwd 同盘」时剥掉盘符，于是
-		// `D:/other/x.js`（cwd 之外的真实文件）与相对路径 `other/x.js`
-		// （实为 `D:/DSH WORK/other/x.js`）归一成同一个键：后写入的那个被 addDirty
-		// 当成重复项静默丢弃，永远不进提示词、也永远不会被审。
-		const hasDrive = /^[A-Za-z]:[/\\]/u.test(out);
-		if (!hasDrive) out = out.replace(/^\/+/u, '');
-		// 大小写只在 Windows 语义下折叠。Linux / macOS 上 `src/Utils.js` 与 `src/utils.js`
-		// 是两个不同文件，一律小写会把后写入的那个当重复项丢掉：既进不了提示词，
-		// 也不进 scopeStat，主 agent 改它永远不会触发复审。
-		const foldCase = process.platform === 'win32' || hasDrive;
-		return foldCase ? out.toLowerCase() : out;
-	};
+	// 归一化只有一份实现（模块级 `fileKey`），复审核对与待审去重共用，避免两处规则漂移。
+	const pathKey = (gate, file) => fileKey(file, gate?.cwd);
 
 	/** 把文件加进待审集合；返回是否是新增（用于计数）。 */
 	const addDirty = (gate, file) => {
@@ -1570,7 +1590,7 @@ function createEngine(ctx) {
 			// 漏一条就等于悄悄放行一条没修的问题。
 			let carriedList = [];
 			if (isRecheck && gate.findings.length > 0) {
-				carriedList = carriedFindings(gate.findings, findings);
+				carriedList = carriedFindings(gate.findings, findings, gate.cwd);
 				findings.push(...carriedList);
 			}
 			const carried = carriedList.length;
@@ -1764,9 +1784,13 @@ function createEngine(ctx) {
 			// 预备期（解析模型 / 等并发空位）里用户点中止，异常会冒到这里。那是用户动作，
 			// 不是模型失败：算进 failStreak 会连点三次就冒「连续失败 3 次，请换模型」，
 			// 把排障方向带偏。
-			const abortedByUser = gate.holdUntilManual === true || /被中止|用户中止/u.test(message);
-			if (abortedByUser) {
-				gate.phase = gate.dirty.size > 0 ? 'awaiting-fix' : 'idle';
+			// 只认文案里的「被中止」：`holdUntilManual` 只是「用户手动重开前别自动派」的
+			// 标记，它可能来自上一轮的中止；拿它当判据会把「没有可用的审查模型」这类
+			// 真实错误也吞成「用户中止」，日志里连原因都不剩。
+			const userAbort = /被中止|用户中止/u.test(message);
+			if (userAbort) {
+				// 预备期 `runReview` 还没写过 `reviewing`，原 phase 仍然有效 —— 在这里改
+				// 反而会造出「首轮还没跑过却显示待修改」，并把上一轮真实的失败原因抹掉。
 				gate.lastError = undefined;
 				touch(gate);
 				pushLog('审查在准备阶段被用户中止，待审改动保留（需要时手动「立即审查」）');
@@ -1874,6 +1898,9 @@ function createEngine(ctx) {
 		}
 
 		if (gate.phase === 'awaiting-fix') {
+			// 纵深防护：`awaiting-fix` 分支原本不看这个标记，于是「预备期中止」把 phase
+			// 写成 awaiting-fix 后，下一次 idle 会绕开用户的中止直接重派。
+			if (gate.holdUntilManual) return;
 			if (!prefs.autoRecheck) return;
 			if (gate.dirty.size === 0) {
 				// 「没改就重审」会得到一模一样的报告。但 shell 类工具（sed -i / git apply /

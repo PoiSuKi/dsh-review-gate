@@ -212,7 +212,21 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.23（当前交付版）
+### 0.1.24（当前交付版）
+
+第 16 轮复审（P0 0 / P1 3 / P2 4）的修复，全部落在插件自身的判定逻辑上：
+
+- **P1-1 预备期中止不再被下一次空闲撤销**：catch 分支不再改 `phase`（预备期 `runReview` 还没写过 `reviewing`，原状态仍然有效），只记日志；`awaiting-fix` 分支首行补 `if (gate.holdUntilManual) return;` 做纵深防护。同时把「用户中止」的判据收窄到文案里的「被中止」——之前用 `holdUntilManual` 当判据，会把「没有可用的审查模型」这类真实错误也吞成「用户中止」，连原因都不进日志。
+- **P1-2 同文件复用编号不再丢问题**：`carriedFindings()` 的点名判定从「id + 文件」升级为「id + 文件 + 身份」——同一文件里 `P1-1` 被新问题复用时，靠行号差 ≤ 3 或标题一致来认；审查范围常常只有一两个大文件，这是最常见的漏审路径。同时把 `prompt-default.mjs` 的 `"previous"` 从建议升级为硬要求，让审查员配合而不是靠插件猜。
+- **P1-3 市场清单时间戳改成 Unix 秒**：`publishTimestamp` 之前写的是毫秒（`1.79e12`），DSH 校验器要求「整数 Unix 秒且 < 1e11」，按 README 添加来源会被整份拒绝。现在由 bump 脚本写 `Math.floor(Date.now() / 1000)`。
+- **P2-1 路径写法漂移不再误判**：把归一化抽成模块级纯函数 `fileKey()`，`pathKey()` 与复审核对共用同一份实现（`./x.js` / `D:\\cwd\\x.js` / `x\\y.js` 同键，cwd 外的同名文件不同键），并补了断言。
+- **P2-2 带前缀的工具名也走排除名单**：`isWriteTool()` 先剥前缀再比 `NOT_FILE_TOOLS`，`dsh_todo_write` / `x_memory_write` 不会再被后缀正则捞成「写文件」。
+- **P2-3 测试不再手抄常量**：`UNVERIFIED_PREFIX` 用正则从 `index.js` 取值，文案改了两边一起变，测试不会假绿。
+- **P2-4 发布脚本可重入**：`_probe/bump.cjs` 带版本参数，README 已有同名段落时报错退出；INSTALL 只改标题与示例文件名，不再全文替换版本号。
+
+测试：`node --test` **15 项全过**（新增 `fileKey`、同文件编号复用、带前缀工具名三组用例）。
+
+### 0.1.23
 
 第 15 轮复审（verdict pass，P0 0 / P1 0 / P2 4）的修复：
 
