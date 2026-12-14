@@ -141,12 +141,25 @@ window.__ModuleLoader__.load({
 
 		const muted = { fontSize: 12, opacity: 0.85, lineHeight: 1.6 };
 
+		/**
+		 * 统一的 JSON 请求。带 10 秒超时：`fetch` 默认没有超时，一次被静默半关闭的连接会让
+		 * `usePoll` 的 `busy` 永远为 true —— 轮询链不再排程、`onVisible` 也因 busy 直接返回，
+		 * 面板停在旧数据上而且不报错（第 27 轮 P2-9）。
+		 */
 		async function request(path, init) {
-			const response = await fetch(path, {
-				credentials: 'same-origin',
-				cache: 'no-store',
-				...init,
-			});
+			const controller = new AbortController();
+			const timer = setTimeout(() => controller.abort(), 10000);
+			let response;
+			try {
+				response = await fetch(path, {
+					credentials: 'same-origin',
+					cache: 'no-store',
+					signal: controller.signal,
+					...init,
+				});
+			} finally {
+				clearTimeout(timer);
+			}
 			let data = {};
 			try {
 				data = await response.json();
@@ -189,11 +202,13 @@ window.__ModuleLoader__.load({
 		}
 
 		/**
-		 * 每 ms 轮询一次；组件卸载即停。
+		 * 按调用方给的 `ms` 间隔轮询；组件卸载即停，页签隐藏时不额外排程。
 		 *
 		 * `setTimeout` 链而不是 `setInterval`：页签在后台时浏览器本来就会把定时器压到
 		 * 分钟级，但恢复可见的瞬间会把攒下的 tick 全放出来；用户切走去看别的窗口时
-		 * 也没必要每 1.5 秒问一次宿主（第 22 轮 P2-4）。
+		 * 也没必要按固定间隔问宿主（第 22 轮 P2-4）。
+		 *
+		 * 实际间隔由调用点决定：`GateEntry` 打开时 1500、关闭时 6000，设置页 2000。
 		 */
 		function usePoll(load, ms) {
 			// serial：上一次成功拉取内容的指纹（只算 gates/prefs/log，不含每次都变的 serverTime）；
@@ -460,7 +475,7 @@ window.__ModuleLoader__.load({
 				h(
 					'div',
 					{ style: muted },
-					`${tx('model')}${tx('sepColon')}${gate?.model ? `${gate.model.provider}/${gate.model.model}${gate.model.reasoningEffort ? ` · ${effortLabel(tx, gate.model.reasoningEffort)}` : ''}${gate.model.auto ? `（${tx('autoPrefix')}：${gate.model.source ?? tx('followSession')}）` : ''}` : tx('notDispatched')}`,
+					`${tx('model')}${tx('sepColon')}${gate?.model ? `${gate.model.provider}/${gate.model.model}${gate.model.reasoningEffort ? ` · ${effortLabel(tx, gate.model.reasoningEffort)}` : ''}${gate.model.auto ? tx('autoSuffix').replace('{source}', gate.model.source ?? tx('followSession')) : ''}` : tx('notDispatched')}`,
 				),
 				gate?.lastError ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `${tx('lastError')}${tx('sepColon')}${gate.lastError}`) : null,
 				gate?.holdUntilManual
@@ -470,7 +485,7 @@ window.__ModuleLoader__.load({
 					? h(
 						'details',
 						{},
-						h('summary', { style: { ...muted, cursor: 'pointer' } }, `${tx('scope')}（${gate.scope.length}）`),
+						h('summary', { style: { ...muted, cursor: 'pointer' } }, tx('scopeWithCount').replace('{n}', String(gate.scope.length))),
 						h(
 							'div',
 							{ style: { ...muted, fontFamily: 'ui-monospace, monospace', marginTop: 4, whiteSpace: 'pre-wrap' } },
@@ -479,7 +494,7 @@ window.__ModuleLoader__.load({
 					)
 					: null,
 				Array.isArray(gate?.dirtyFiles) && gate.dirtyFiles.length > 0
-					? h('div', { style: muted }, `${tx('dirty')}：${gate.dirtyFiles.length} · ${gate.dirtyFiles.slice(0, 4).join('、')}${gate.dirtyFiles.length > 4 ? ' …' : ''}`)
+					? h('div', { style: muted }, `${tx('dirty')}${tx('sepColon')}${gate.dirtyFiles.length} · ${gate.dirtyFiles.slice(0, 4).join(tx('sepComma'))}${gate.dirtyFiles.length > 4 ? ` ${tx('ellipsis')}` : ''}`)
 					: null,
 				gate?.stateFile
 					? h(
@@ -489,7 +504,7 @@ window.__ModuleLoader__.load({
 						h(
 							'div',
 							{ style: { ...muted, fontFamily: 'ui-monospace, monospace', marginTop: 4, wordBreak: 'break-all' } },
-							`${tx('stateLabel')}${tx('sepColon')}${gate.stateFile}${typeof gate.scopeStatSize === 'number' ? `（${tx('mtimeSnapshot')} ${gate.scopeStatSize}）` : ''}`,
+							`${tx('stateLabel')}${tx('sepColon')}${gate.stateFile}${typeof gate.scopeStatSize === 'number' ? tx('mtimeSuffix').replace('{n}', String(gate.scopeStatSize)) : ''}`,
 						),
 					)
 					: null,
@@ -501,7 +516,7 @@ window.__ModuleLoader__.load({
 						// React 元素，而设置页每 2 秒就整树重渲染一次，最坏情况一次要协调上万个
 						// 节点，用户在提示词框里打字会明显卡顿（第 26 轮 P2-2）。展开才渲染。
 						{ onToggle: (event) => setHistoryOpen(Boolean(event.currentTarget?.open)) },
-						h('summary', { style: { ...muted, cursor: 'pointer' } }, `${tx('history')}（${records.length}）`),
+						h('summary', { style: { ...muted, cursor: 'pointer' } }, tx('historyWithCount').replace('{n}', String(records.length))),
 						historyOpen ? records
 							.slice()
 							.reverse()
@@ -519,7 +534,7 @@ window.__ModuleLoader__.load({
 										h(
 											'span',
 											{ style: { fontSize: 11, opacity: 0.85 } },
-											`${record.error ? `${tx('failedTag')}（${stopLabel(tx, record.stopReason)}）` : verdictLabel(tx, record.verdict)}${record.nonBlockingOnly ? ` · ${tx('nonBlockingOnlyTag')}` : ''}${record.carried ? ` · ${tx('carriedTag')}` : ''} · ${Math.round((record.durationMs ?? 0) / 1000)}s`,
+											`${record.error ? tx('failedWithStop').replace('{stop}', stopLabel(tx, record.stopReason)) : verdictLabel(tx, record.verdict)}${record.nonBlockingOnly ? ` · ${tx('nonBlockingOnlyTag')}` : ''}${record.carried ? ` · ${tx('carriedTag')}` : ''} · ${Math.round((record.durationMs ?? 0) / 1000)}s`,
 										),
 									),
 									record.error ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, record.error) : null,
@@ -712,7 +727,7 @@ window.__ModuleLoader__.load({
 				} catch (error2) {
 					// 409（正在准备/正在进行）这类 HTTP 错误不会写进 gate.lastError，
 					// 以前这里空 catch，用户看到的是「点了没反应」。
-					setNotice(`${tx('runFailed')}：${error2?.message ?? String(error2)}`);
+					setNotice(`${tx('runFailed')}${tx('sepColon')}${error2?.message ?? String(error2)}`);
 				} finally {
 					setBusy(false);
 				}
@@ -722,7 +737,7 @@ window.__ModuleLoader__.load({
 				try {
 					await postJson('/api/review-gate/abort', { sessionId: target });
 				} catch (error2) {
-					setNotice(`${tx('abortFailed')}：${error2?.message ?? String(error2)}`);
+					setNotice(`${tx('abortFailed')}${tx('sepColon')}${error2?.message ?? String(error2)}`);
 				}
 			};
 
@@ -867,7 +882,7 @@ window.__ModuleLoader__.load({
 					setSettings((prev) => ({ ...prev, ...data, defaults: data?.defaults ?? prev?.defaults }));
 					// 只在草稿仍等于刚提交的文本时回写：POST 往返期间用户继续敲的字不能被服务端回声覆盖（第 27 轮 P2-3）。
 					if (patch.prompt !== undefined) setDraft((cur) => (cur === patch.prompt ? (data?.values?.prompt ?? '') : cur));
-					setNotice(note ?? msg(tx, 'saved', '已保存'));
+					flashNotice(note ?? msg(tx, 'saved', '已保存'));
 					// 返回给调用方：服务端会把 maxRounds 之类钳到合法区间，
 					// 输入框要能用返回值回写，否则界面显示 10、实际生效 6。
 					return data;
@@ -897,9 +912,9 @@ window.__ModuleLoader__.load({
 				setBusy(true);
 				try {
 					await postJson('/api/review-gate/run', { sessionId, reset: reset === true });
-					flashNotice(msg(tx, 'runStarted', '已经派出审查'));
+					flashNotice(msg(tx, 'runStarted', '已请求派遣，结果见卡片状态'));
 				} catch (error2) {
-					flashNotice(`${msg(tx, 'runFailed', '触发失败')}：${error2?.message ?? String(error2)}`);
+					flashNotice(`${msg(tx, 'runFailed', '触发失败')}${tx('sepColon')}${error2?.message ?? String(error2)}`);
 				} finally {
 					setBusy(false);
 				}
@@ -910,7 +925,7 @@ window.__ModuleLoader__.load({
 					await postJson('/api/review-gate/abort', { sessionId });
 					flashNotice(msg(tx, 'abortStarted', '已请求中止'));
 				} catch (error2) {
-					flashNotice(`${msg(tx, 'abortFailed', '中止失败')}：${error2?.message ?? String(error2)}`);
+					flashNotice(`${msg(tx, 'abortFailed', '中止失败')}${tx('sepColon')}${error2?.message ?? String(error2)}`);
 				}
 			};
 
@@ -1284,7 +1299,6 @@ window.__ModuleLoader__.load({
 			title: '交付前独立审查',
 			close: '关闭',
 			run: '立即审查',
-			reset: '重开闸门',
 			clearHistory: '清空当前问题清单',
 			resetConfirm: '重开将清空当前问题清单，历史轮次保留。继续？',
 			cardSwitch: '开关',
@@ -1297,15 +1311,12 @@ window.__ModuleLoader__.load({
 			labelMaxRounds: '最多复审',
 			abort: '中止',
 			running: '● 进行中',
-			roundOf: '轮',
 			updated: '更新',
 			model: '审查模型',
 			notDispatched: '未派遣',
 			lastError: '最近错误',
 			dirty: '待审改动',
 			storage: '状态与流水账',
-			history: '历史轮次',
-			scope: '本轮审查范围',
 			entryIdle: '审查',
 			noSession: '这个入口没拿到会话 id，请到「设置 → 交付前审查」的审查进度区触发。',
 			empty: '这个会话还没有审查记录。主 agent 写完代码、本轮结束后会自动开始第一轮审查；也可以点下面的按钮手动跑一轮。',
@@ -1325,15 +1336,12 @@ window.__ModuleLoader__.load({
 			loading: '加载中…',
 			loadingSettings: '正在读取审查设置…',
 			saved: '已保存',
-			autoPrefix: '自动',
 			followSession: '跟随本会话',
 			stateLabel: 'state',
-			mtimeSnapshot: 'mtime 快照',
 			roundLabel: '第',
 			teamTag: '团队协作',
-			failedTag: '失败',
 			sessionTag: '会话',
-			runStarted: '已经派出审查',
+			runStarted: '已请求派遣，结果见卡片状态',
 			abortStarted: '已请求中止',
 			runFailed: '触发失败',
 			abortFailed: '中止失败',
@@ -1398,6 +1406,14 @@ window.__ModuleLoader__.load({
 			'modelDefault': '模型默认',
 			'noEffort': '该模型没有可调等级',
 			sepColon: '：',
+			sepComma: '、',
+			ellipsis: '…',
+			autoSuffix: '（自动：{source}）',
+			scopeWithCount: '审查范围（{n} 个文件）',
+			historyWithCount: '历史轮次（{n}）',
+			mtimeSuffix: '（mtime 快照 {n} 条）',
+			failedWithStop: '失败（{stop}）',
+			'phase.unknown': '待命',
 			roundOfTotal: '第 {n}/{m} 轮',
 			resetWithClear: '重开闸门（清空当前问题清单）',
 			effortFollowSession: '跟随本会话模型的默认等级',
@@ -1436,7 +1452,6 @@ window.__ModuleLoader__.load({
 			title: 'Pre-delivery review',
 			close: 'Close',
 			run: 'Review now',
-			reset: 'Reset gate',
 			clearHistory: 'clear current findings',
 			resetConfirm: 'Resetting clears the current findings; past rounds stay. Continue?',
 			cardSwitch: 'Enable',
@@ -1449,7 +1464,6 @@ window.__ModuleLoader__.load({
 			labelMaxRounds: 'Max rounds',
 			abort: 'Abort',
 			running: '● running',
-			roundOf: 'round',
 			// 值不能等于键：取词包装把「值 === 键」当成缺词条回退到中文
 			// （第 23 轮 P1-1，审查员 agent-38）。
 			updated: 'updated at',
@@ -1458,8 +1472,6 @@ window.__ModuleLoader__.load({
 			lastError: 'Last error',
 			dirty: 'Pending changes',
 			storage: 'State & journal',
-			history: 'History',
-			scope: 'Review scope',
 			entryIdle: 'Review',
 			noSession: 'This entry did not receive a session id. Trigger it from Settings → Pre-delivery review.',
 			empty: 'No review record in this session yet. The first round starts automatically when a turn ends after code was written; you can also start one manually below.',
@@ -1479,15 +1491,12 @@ window.__ModuleLoader__.load({
 			loading: 'Loading…',
 			loadingSettings: 'Reading review settings…',
 			saved: 'Saved',
-			autoPrefix: 'auto',
 			followSession: 'follows this session',
 			stateLabel: 'state',
-			mtimeSnapshot: 'mtime snapshots',
 			roundLabel: 'Round',
 			teamTag: 'team',
-			failedTag: 'Failed',
 			sessionTag: 'Session',
-			runStarted: 'Review dispatched',
+			runStarted: 'Dispatch requested — see the card for status',
 			abortStarted: 'Abort requested',
 			runFailed: 'Could not start the review',
 			abortFailed: 'Could not abort',
@@ -1518,6 +1527,14 @@ window.__ModuleLoader__.load({
 			effortFollowSession: 'follow this session model default level',
 			noEffort: 'no adjustable effort for this model',
 			sepColon: ': ',
+			sepComma: ', ',
+			ellipsis: '…',
+			autoSuffix: ' (auto: {source})',
+			scopeWithCount: 'review scope ({n} files)',
+			historyWithCount: 'history ({n})',
+			mtimeSuffix: ' (mtime snapshot of {n} files)',
+			failedWithStop: 'failed ({stop})',
+			'phase.unknown': 'Idle',
 			roundOfTotal: 'round {n} of {m}',
 			resetWithClear: 'reset gate (clear current findings)',
 			savedModel: 'Model saved',
@@ -1617,7 +1634,7 @@ window.__ModuleLoader__.load({
 				// 会话头部工具栏：就在「对话 / 轨迹 / 上下文」这条标签行的右侧、对话的上方。
 				// order 取 45，排在背景任务/子 agent 那组图标之前，位置稳定不跳。
 				// 和 `Section` 一样包一层 `t`：头部槽位并不保证注入 `t`，直接塞裸组件时
-				// `props?.t ?? ((key) => key)` 会把 `entryIdle` / `roundOf` 这些 key 原样显示。
+				// `props?.t ?? ((key) => key)` 会把 `entryIdle` / `roundOfTotal` 这些 key 原样显示。
 				const Entry = (props) => h(GateEntry, { ...props, t });
 				ctx.slots.inject('conversation.session.header.utilities', () =>
 					ctx.slots.register(

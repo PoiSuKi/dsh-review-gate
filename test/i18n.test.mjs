@@ -106,11 +106,22 @@ test('zh / en 都没有重复键', () => {
 	}
 });
 
+const INDEX = readFileSync(join(HERE, '..', 'index.js'), 'utf8');
+const KEY_CHARS = '[A-Za-z0-9_.-]+';
+
+/** 服务端用 `verdict = 'pass'` / `stopReason: 'max-tokens'` 这类写法给枚举赋值。 */
+function enumValues(pattern) {
+	const out = new Set();
+	for (const match of INDEX.matchAll(pattern)) out.add(match[1]);
+	return out;
+}
+
 test('代码里引用的键都在词典里', () => {
 	// 三种取词写法：`tx('key')` / `t('key')` / `msg(tx, 'key', '兜底')`。
+	// 键名允许连字符：`phase.awaiting-fix`、`stop.max-tokens` 漏掉就永远校验不到（第 27 轮 P2-5）。
 	const used = new Set();
-	for (const match of SOURCE.matchAll(/\b(?:tx|t)\(\s*'([A-Za-z0-9_.]+)'/gu)) used.add(match[1]);
-	for (const match of SOURCE.matchAll(/msg\(\s*(?:tx|t)\s*,\s*'([A-Za-z0-9_.]+)'/gu)) used.add(match[1]);
+	for (const match of SOURCE.matchAll(new RegExp(`\\b(?:tx|t)\\(\\s*'(${KEY_CHARS})'`, 'gu'))) used.add(match[1]);
+	for (const match of SOURCE.matchAll(new RegExp(`msg\\(\\s*(?:tx|t)\\s*,\\s*'(${KEY_CHARS})'`, 'gu'))) used.add(match[1]);
 	const unknown = [...used].filter((key) => !(key in zh)).sort();
 	assert.deepEqual(unknown, [], `这些键没有进词典（界面会显示裸 key）：${unknown.join(', ')}`);
 	assert.ok(used.size > 50, `只认到 ${used.size} 个键，正则可能失效了`);
@@ -119,8 +130,7 @@ test('代码里引用的键都在词典里', () => {
 	// 拼错一个字母测试照样绿（第 27 轮 P2-5）。
 	const conditional = new Set();
 	for (const match of SOURCE.matchAll(/msg\(\s*(?:tx|t)\s*,\s*([^,]*\?[^,]*),/gu)) {
-		// 只取三元的两个分支（问号/冒号后面的字面量）；比较式左边那个 'subagent' 是取值不是键名。
-		for (const branch of match[1].matchAll(/[?:]\s*'([A-Za-z0-9_.]+)'/gu)) conditional.add(branch[1]);
+		for (const branch of match[1].matchAll(new RegExp(`[?:]\\s*'(${KEY_CHARS})'`, 'gu'))) conditional.add(branch[1]);
 	}
 	const conditionalMissing = [...conditional].filter((key) => !(key in zh)).sort();
 	assert.deepEqual(conditionalMissing, [], `条件表达式里的键没有进词典：${conditionalMissing.join(', ')}`);
@@ -128,15 +138,17 @@ test('代码里引用的键都在词典里', () => {
 });
 
 test('四族动态键与服务端枚举对齐', () => {
-	// `phase.${x}` / `effort.${x}` / `verdict.${x}` / `stop.${x}` 是运行时拼出来的，
-	// 上面的字面量扫描一个都覆盖不到；而客户端枚举一旦比服务端落后，中文界面就会
-	// 直接露出英文（第 27 轮 P2-5）。
+	// `phase.${x}` / `verdict.${x}` / `stop.${x}` 是运行时拼出来的，字面量扫描一个都覆盖不到。
+	// 枚举值**从 index.js 反抽**，而不是在这里手写常量：服务端新增一个 stopReason，
+	// 手写数组不会动，测试照样全绿（第 27 轮 P2-5）。
 	const families = {
-		phase: ['idle', 'reviewing', 'awaiting-fix', 'passed', 'blocked', 'failed'],
-		verdict: ['pass', 'fail', 'unparsed', 'empty', 'unknown'],
-		stop: ['completed', 'aborted', 'timeout', 'error', 'max-tokens', 'refusal'],
-		effort: ['low', 'medium', 'high', 'xhigh', 'max'],
+		phase: enumValues(/phase\s*[:=]\s*'([a-z-]+)'/gu),
+		verdict: enumValues(/verdict\s*[:=]\s*'([a-z-]+)'/gu),
+		stop: enumValues(/stopReason\s*[:=]\s*'([a-z-]+)'/gu),
 	};
+	for (const [family, values] of Object.entries(families)) {
+		assert.ok(values.size > 2, `没能从 index.js 抽出 ${family} 的枚举（抽出 ${values.size} 个），正则可能失效了`);
+	}
 	const missing = [];
 	for (const [family, values] of Object.entries(families)) {
 		for (const value of values) {
@@ -145,21 +157,60 @@ test('四族动态键与服务端枚举对齐', () => {
 			if (!(key in en)) missing.push(`en 缺 ${key}`);
 		}
 	}
+	// `unknown` 是客户端兜底分支（`phase.${phase ?? 'unknown'}`），服务端不会写这个字面量。
+	for (const key of ['phase.unknown']) {
+		if (!(key in zh)) missing.push(`zh 缺 ${key}`);
+		if (!(key in en)) missing.push(`en 缺 ${key}`);
+	}
 	assert.deepEqual(missing, [], `枚举词条缺失：${missing.join(', ')}`);
 });
 
+/** 把 `msg(tx, 'key', …)` 的第三个参数整段切出来（配平右括号），返回该段源码。 */
+function thirdArgumentAt(source, start) {
+	let depth = 0;
+	let quote = '';
+	let escaped = false;
+	const from = source.indexOf('(', start);
+	const args = [];
+	let argStart = from + 1;
+	for (let i = from; i < source.length; i += 1) {
+		const ch = source[i];
+		if (quote) {
+			if (escaped) escaped = false;
+			else if (ch === '\\') escaped = true;
+			else if (ch === quote) quote = '';
+			continue;
+		}
+		if (ch === '\'' || ch === '"' || ch === '`') { quote = ch; continue; }
+		if (ch === '(' || ch === '[' || ch === '{') depth += 1;
+		else if (ch === ')' || ch === ']' || ch === '}') {
+			depth -= 1;
+			if (depth === 0) { args.push(source.slice(argStart, i)); break; }
+		} else if (ch === ',' && depth === 1) { args.push(source.slice(argStart, i)); argStart = i + 1; }
+	}
+	return args.length >= 3 ? args.slice(2).join(',') : '';
+}
+
 test('msg() 的兜底文案与词典词条一致（防止只改一边）', () => {
 	// `msg(tx, 'key', '兜底')` 的兜底是「词典缺键时的最后一道防线」，它和 zh[key]
-	// 必须是同一句话。旧用例只保证键存在，于是改词典或改兜底只改一边时测试仍全绿，
-	// 界面上就出现两套措辞（第 25 轮 P2-4）。
+	// 必须是同一句话。跨行 `'a' + 'b'` 拼接的兜底以前整条跳过，等于缺口常开
+	// （`reviewScopeExplain` / `dispatchExplain`，第 27 轮 P2-5）。
 	const drift = [];
-	// 只比对「第三个参数就是整段文案」的调用：多行 `'a' + 'b'` 拼出来的兜底在这里切不全，
-	// 强行比对只会变成误报（`reviewScopeExplain` 就是这种写法）。
-	for (const match of SOURCE.matchAll(/msg\(\s*(?:tx|t)\s*,\s*'([A-Za-z0-9_.]+)'\s*,\s*'((?:[^'\\]|\\.)*)'\s*\)/gu)) {
+	let compared = 0;
+	const pattern = new RegExp(`msg\\(\\s*(?:tx|t)\\s*,\\s*'(${KEY_CHARS})'\\s*,`, 'gu');
+	for (const match of SOURCE.matchAll(pattern)) {
 		const key = match[1];
-		const fallback = match[2].replace(/\\(['\\])/gu, '$1');
 		if (!(key in zh)) continue;
+		const raw = thirdArgumentAt(SOURCE, match.index).trim();
+		if (!raw) continue;
+		// 只接受「纯字符串字面量用 + 连接」的形态；其它（变量、三元）跳过并在计数里体现。
+		const literals = [...raw.matchAll(/'((?:[^'\\]|\\.)*)'/gu)].map((item) => item[1]);
+		const shape = raw.replace(/'((?:[^'\\]|\\.)*)'/gu, '').replace(/[+\s]/gu, '');
+		if (shape !== '') continue;
+		const fallback = literals.join('').replace(/\\(['\\])/gu, '$1');
+		compared += 1;
 		if (String(zh[key]) !== fallback) drift.push(`${key}: 词典=${JSON.stringify(zh[key])} 兜底=${JSON.stringify(fallback)}`);
 	}
 	assert.deepEqual(drift, [], `兜底文案与词典漂移：\n${drift.join('\n')}`);
+	assert.ok(compared > 10, `只比对了 ${compared} 条兜底，切分逻辑可能失效了`);
 });

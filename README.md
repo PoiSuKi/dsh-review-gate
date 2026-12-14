@@ -212,7 +212,39 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.39（当前交付版）
+### 0.1.40（当前交付版）
+
+第 27 轮第二批复审的 7 条 P2，全部修完（审查员判定 pass，无 P0/P1）。
+
+**测试（P2-5，旧问题终于关掉）**
+
+- `test/i18n.test.mjs` 的 `phase` / `verdict` / `stop` 三族枚举不再手写常量，改为从 `index.js` 用 `phase\s*[:=]\s*'…'`、`verdict\s*[:=]\s*'…'`、`stopReason\s*[:=]\s*'…'` 反向抽取；抽不到就 `assert` 失败，不再静默跳过。服务端新增一个 `stopReason`，测试立刻红。
+- 四处键名字符类统一成 `[A-Za-z0-9_.-]+`，`phase.awaiting-fix`、`stop.max-tokens` 这类带连字符的键现在会被字面量扫描和条件表达式扫描校验。
+- 补 `phase.unknown` 词条（`phaseLabel` 在 `phase` 为空时拼的就是这个键，原先两份词典都没有，徽章会渲染成空胶囊）。
+- 兜底漂移测试改成先按配平右括号切出 `msg(tx, 'key', …)` 的第三个参数，再把 `'a' + 'b'` 拼成完整兜底比对，不再整条跳过。
+
+**标点（P2-6）**
+
+- 新增 `sepComma`（`、` / `, `）、`ellipsis`、`autoSuffix`、`scopeWithCount`、`historyWithCount`、`mtimeSuffix`、`failedWithStop` 七个模板词条；卡片里剩下的全角括号、顿号、写死的 `：` 全部改为取词典。
+- 顺手删掉被模板键取代的 6 个死键（`autoPrefix`、`mtimeSnapshot`、`failedTag`、`history`、`scope`），zh / en 两侧同步删，键集合仍完全对称。
+
+**死键与注释（P2-7 / P2-8）**
+
+- 删 `reset`、`roundOf` 四条死词条，`client.js` 里唯一引用它们的注释改指 `roundOfTotal`。
+- `usePoll` 的 JSDoc 改成「按调用方给的 `ms` 间隔轮询；组件卸载即停，页签隐藏时不额外排程」，并注明真实调用点：`GateEntry` 打开 1500、关闭 6000，设置页 2000。
+
+**请求超时（P2-9）**
+
+- `request()` 加 10 秒 `AbortController`：`fetch` 默认没有超时，一次被静默半关闭的连接会让 `usePoll` 的 `busy` 永远为 true —— 轮询链不再排程、`onVisible` 也因 `busy` 直接返回，面板停在旧数据上且不报错。现在超时会走 `catch` 写进 `state.error`，轮询链自然重排。
+
+**假成功（P2-10）与提示定时器（P2-11）**
+
+- 「立即审查」的成功提示从「已经派出审查」改成中性的「已请求派遣，结果见卡片状态」：`handleRun` 是 fire-and-forget，派遣失败由服务端异步写进 `gate.lastError`，原来的文案会和几秒后出现的红字互相矛盾。
+- `save()` 设提示改走 `flashNotice()`，与「立即审查」共用同一条 8 秒定时器通道；先触发审查再切开关时，新的「已保存」不会再被旧定时器提前清掉。
+
+校验：`node --check index.js` / `client.js` 通过；`node --test test/parse.test.mjs test/i18n.test.mjs` 32/32。
+
+### 0.1.39
 
 审查员复审 0.1.38 判 fail（1 条 P1 + 4 条 P2），逐条修完。
 
