@@ -25,7 +25,7 @@ profile 路径（下文用 `<PROFILE>` 代指）：
 `dsh-review-gate-0.1.34.zip` 里有：
 
 ```
-dsh-review-gate-0.1.34.tgz     ← 真正的安装包（npm pack 产物，13 个文件：含 test/）
+dsh-review-gate-0.1.34.tgz     ← 真正的安装包（npm pack 产物，含 test/ 下的两个测试文件）
 README.md                     ← 功能、设计、设置项、触发条件、更新日志、验收对照
 INSTALL.md                    ← 本文
 LICENSE                       ← MIT
