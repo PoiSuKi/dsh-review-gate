@@ -27,12 +27,12 @@
       "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJjdXJyZW50Q29sb3IiIHN0cm9rZS13aWR0aD0iMS43IiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiPgogIDxwYXRoIGQ9Ik0xMiAyLjggNC42IDUuNnY2LjFjMCA0LjIgMy4xIDcuNCA3LjQgOS41IDQuMy0yLjEgNy40LTUuMyA3LjQtOS41VjUuNkwxMiAyLjhaIi8+CiAgPHBhdGggZD0ibTguNyAxMS45IDIuMyAyLjQgNC40LTQuNiIvPgo8L3N2Zz4K",
       "versions": [
         {
-          "version": "0.1.16",
-          "publishTimestamp": "2026-12-14T17:16:00Z",
+          "version": "0.1.17",
+          "publishTimestamp": "2026-12-14T17:35:00Z",
           "source": {
             "type": "git",
             "url": "https://github.com/PoiSuKi/dsh-review-gate",
-            "commit": "f471f0b8d333f25baef05f5ed776f7ae7b028411"
+            "commit": "5d3f95c12c43b16d33fd6ff23a95df855ed4be8a"
           },
           "engines": {
             "dsh": ">=0.1.0"
