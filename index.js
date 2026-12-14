@@ -20,7 +20,7 @@
 
 import z from '@deepseek-ai/schemastery';
 import { appendFileSync, statSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_PROMPT, RECHECK_BLOCK, REPORT_CONTRACT } from './prompt-default.mjs';
 
@@ -76,7 +76,15 @@ const WRITE_TOOLS = new Set([
  * 宿主里同一个能力可能有多个别名（`apply_patch` / `dsh_apply_patch` / `patch`），
  * 所以除了精确匹配，还对补丁类工具做后缀匹配，避免换了前缀就漏记。
  */
+/**
+ * 名字像写文件、其实不碰文件的工具。
+ * `todo_write` 命中下面 `_write$` 的后缀正则，参数里的 `target: 'memory'` 会被
+ * 当成文件路径塞进待审清单（`reviewScope=all` 时最明显）；`schedule_edit` 同理。
+ */
+const NOT_FILE_TOOLS = new Set(['todo_write', 'todo_read', 'todo_list', 'schedule_edit', 'schedule_create', 'schedule_view', 'schedule_list', 'memory_write']);
+
 function isWriteTool(name) {
+	if (NOT_FILE_TOOLS.has(name)) return false;
 	if (WRITE_TOOLS.has(name)) return true;
 	return /(?:^|[_-])(?:write|edit|patch)(?:_file)?$/u.test(name);
 }
@@ -625,9 +633,17 @@ function createEngine(ctx) {
 				round: 0,
 				cwd: undefined,
 				dirty: new Set(),
+				// 同一文件的绝对/相对/带盘符写法只算一条：键由 pathKey() 归一化后得到。
+				dirtyIndex: new Map(),
 				dirtyAt: 0,
 				fromSubagent: false,
 				scope: [],
+				// 上一轮送审文件的 mtime/size 快照：shell（sed -i / git apply / 代码生成器）
+				// 改文件时工具参数里没有路径，只能靠磁盘状态发现「主 agent 确实改了」。
+				scopeStat: new Map(),
+				// 用户点了「中止」后不再自动重派，直到手动「立即审查」。
+				holdUntilManual: false,
+				blockedNotified: false,
 				findings: [],
 				counts: { P0: 0, P1: 0, P2: 0 },
 				blockOn: ['P0', 'P1'],
@@ -654,6 +670,81 @@ function createEngine(ctx) {
 
 	// ------------------------------------------------------------------ 记录写入
 
+	/**
+	 * 文件的「比较键」：同一份文件可能以 `D:\a\b.js`、`a/b.js`、`./a/b.js`、
+	 * `\\?\D:\a\b.js` 等多种写法出现（apply_patch 用相对路径，子 agent 常写绝对路径），
+	 * 不去重就会在提示词里重复列出同一文件、占满 MAX_PROMPT_FILES 配额。
+	 */
+	const pathKey = (gate, file) => {
+		let out = String(file ?? '').trim().replaceAll('\\', '/').replace(/^\.\//u, '');
+		if (out.startsWith('//?/')) out = out.slice(4);
+		const base = String(gate?.cwd ?? '').replaceAll('\\', '/').replace(/\/+$/u, '');
+		if (base && out.toLowerCase().startsWith(`${base.toLowerCase()}/`)) out = out.slice(base.length + 1);
+		return out.replace(/^[A-Za-z]:/u, '').replace(/^\/+/u, '').toLowerCase();
+	};
+
+	/** 把文件加进待审集合；返回是否是新增（用于计数）。 */
+	const addDirty = (gate, file) => {
+		const display = String(file ?? '').trim().replaceAll('\\', '/');
+		if (display.length === 0) return false;
+		const key = pathKey(gate, display);
+		if (!gate.dirtyIndex) gate.dirtyIndex = new Map();
+		const known = gate.dirtyIndex.get(key);
+		if (known !== undefined) {
+			// 同一文件的另一种写法：保留先来的那条，避免计数与提示词重复。
+			return false;
+		}
+		gate.dirtyIndex.set(key, display);
+		gate.dirty.add(display);
+		return true;
+	};
+
+	const dropDirty = (gate, file) => {
+		gate.dirty.delete(file);
+		if (gate.dirtyIndex) gate.dirtyIndex.delete(pathKey(gate, file));
+	};
+
+	const absOf = (gate, file) => {
+		const value = String(file ?? '').replaceAll('\\', '/');
+		if (isAbsolute(value) || /^[A-Za-z]:\//u.test(value)) return value;
+		const base = String(gate?.cwd ?? '').replaceAll('\\', '/').replace(/\/+$/u, '');
+		return base ? `${base}/${value}` : value;
+	};
+
+	const statOf = (gate, file) => {
+		try {
+			const info = statSync(absOf(gate, file));
+			return { at: info.mtimeMs, size: info.size };
+		} catch {
+			return undefined;
+		}
+	};
+
+	const snapshotScope = (gate, files) => {
+		const stat = new Map();
+		for (const file of files ?? []) {
+			const info = statOf(gate, file);
+			if (info) stat.set(file, info);
+		}
+		gate.scopeStat = stat;
+	};
+
+	/**
+	 * 找出「上一轮送审之后被写过」的文件。
+	 * 主要覆盖 shell 类工具（`sed -i`、`git apply`、`prettier --write`、代码生成器）：
+	 * 它们的参数里没有文件路径，工具事件看不见，只能靠 mtime/size 变化补上。
+	 */
+	const changedSinceScope = (gate) => {
+		if (!gate.scopeStat || gate.scopeStat.size === 0) return [];
+		const changed = [];
+		for (const [file, before] of gate.scopeStat) {
+			const after = statOf(gate, file);
+			if (!after) continue;
+			if (!before || after.at !== before.at || after.size !== before.size) changed.push(file);
+		}
+		return changed;
+	};
+
 	const noteWrite = (sessionId, files) => {
 		if (!sessionId || files.length === 0) return;
 		const root = rootOf(sessionId);
@@ -666,10 +757,7 @@ function createEngine(ctx) {
 		const skipped = files.length - kept.length;
 		let added = 0;
 		for (const file of kept) {
-			if (!gate.dirty.has(file)) {
-				gate.dirty.add(file);
-				added += 1;
-			}
+			if (addDirty(gate, file)) added += 1;
 		}
 		gate.dirtyAt = now();
 		// 只有「主 agent 派出去的 agent」写入，才自动开闸；主 agent 自己边写边改不算交付，
@@ -836,6 +924,12 @@ function createEngine(ctx) {
 			//    下一轮也拿不到复审上下文）；② 不消费 dirty（否则这批文件被当成「已审」，
 			//    之后 idle 直接返回，永远不会自动重试）。
 			gate.phase = 'failed';
+			// 例外：团队模式下「半份报告」已经解析出的问题仍然有诊断价值，
+			// 首轮时更不能整批丢掉——否则 UI 看不到任何 P0，下一轮还得从零发现。
+			if (gate.findings.length === 0 && (record.findings?.length ?? 0) > 0) {
+				gate.findings = record.findings;
+				gate.counts = record.counts;
+			}
 			touch(gate);
 			pushLog(`第 ${record.round} 轮失败：${record.error ?? record.stopReason}（该批改动保留，下次空闲自动重试）`);
 			return;
@@ -845,6 +939,8 @@ function createEngine(ctx) {
 		gate.counts = record.counts;
 		gate.scope = record.files;
 		gate.round = record.round;
+		snapshotScope(gate, record.files);
+		gate.blockedNotified = false;
 		const blocking = gate.blockOn.some((severity) => (record.counts[severity] ?? 0) > 0);
 		if (!blocking) {
 			gate.phase = 'passed';
@@ -854,7 +950,7 @@ function createEngine(ctx) {
 			gate.phase = 'awaiting-fix';
 		}
 		// 只清掉「这一轮真正送进提示词」的脏标记：审查期间主 agent 新写的文件要留到下一轮。
-		for (const file of record.reviewedDirty ?? []) gate.dirty.delete(file);
+		for (const file of record.reviewedDirty ?? []) dropDirty(gate, file);
 		touch(gate);
 		pushLog(`第 ${record.round} 轮完成：${gate.phase}（P0=${record.counts.P0} P1=${record.counts.P1} P2=${record.counts.P2}）`);
 	};
@@ -1093,7 +1189,11 @@ function createEngine(ctx) {
 	const pending = new Set();
 	const dispatch = async (gate, options = {}) => {
 		const id = gate.rootSessionId;
-		if (pending.has(id)) return;
+		if (pending.has(id)) {
+			// 静默跳过会让人以为「点了没反应」，留一行日志说明是被上一轮挡住的。
+			pushLog('上一轮派遣还在进行，本次触发跳过');
+			return;
+		}
 		pending.add(id);
 		if (gate.recheckTimer !== undefined) {
 			clearTimeout(gate.recheckTimer);
@@ -1121,10 +1221,23 @@ function createEngine(ctx) {
 
 	// ------------------------------------------------------------------ 事件入口
 
-	const onToolExecuted = (exec) => {
+	const onToolExecuted = (exec, failed = false) => {
 		const info = readToolExecution(exec);
 		if (!info) return;
 		if (!isWriteTool(info.name)) return;
+		// 宿主对抛错/被拒的工具同样会走这个监听器（"thrown tools still reach this
+		// waterfall as errors"）。失败的 write / edit / apply_patch 一个字节都没落地：
+		// 沙箱拒绝、补丁任一 hunk 不匹配整份被拒、edit 的 old_string 不存在。
+		// 把它们记成「本轮改动」会凭空触发审查，awaiting-fix 阶段还会白烧一轮复审，
+		// 连续几次就走到 blocked，而代码其实一行没动。
+		if (failed) {
+			const key = `${info.name}!failed`;
+			if (!warnedTools.has(key)) {
+				warnedTools.add(key);
+				pushLog(`工具 ${info.name} 调用失败（result.isError），这次没有文件被改动，不计入审查`);
+			}
+			return;
+		}
 		const files = extractPaths(info.input);
 		// 写得进去、却抠不出路径 = 闸门看不见这次改动。宁可吵一句，也不要静默漏审。
 		if (files.length === 0) {
@@ -1171,7 +1284,16 @@ function createEngine(ctx) {
 
 		if (gate.phase === 'awaiting-fix') {
 			if (!prefs.autoRecheck) return;
-			if (gate.dirty.size === 0) return; // 没改就重审会得到一模一样的报告，没有意义。
+			if (gate.dirty.size === 0) {
+				// 「没改就重审」会得到一模一样的报告。但 shell 类工具（sed -i / git apply /
+				// 代码生成器）改文件时插件看不见路径，所以这里再问一次磁盘：
+				// 上一轮送审的文件 mtime/size 变了，就说明主 agent 确实改过，继续复审。
+				const touched = changedSinceScope(gate);
+				const kept = prefs.reviewScope === 'all' ? touched : touched.filter((file) => isCodeFile(file));
+				for (const file of kept) addDirty(gate, file);
+				if (kept.length === 0) return;
+				pushLog(`检测到 ${kept.length} 个文件在磁盘上被改动（shell / 外部工具），继续复审`);
+			}
 			const wait = RECHECK_COOLDOWN_MS - (now() - gate.lastReviewAt);
 			if (wait > 0) {
 				// 冷却期里的空闲不能直接丢掉：主 agent 可能刚改完就空闲，等下一次会话事件
@@ -1190,7 +1312,16 @@ function createEngine(ctx) {
 		}
 		// 轮次用尽的闸门只接受手动「立即审查」，不再自动派 —— 否则改一行就多审一轮，
 		// 永远突破 maxRounds 也永远停不下来。
-		if (gate.phase === 'blocked') return;
+		if (gate.phase === 'blocked') {
+			if (!gate.blockedNotified) {
+				gate.blockedNotified = true;
+				pushLog('轮次已用尽，不再自动派遣；需要时请手动「立即审查」');
+			}
+			return;
+		}
+		// 用户点过「中止」：不再自动重派（那等于把用户的中止意图撤销掉），
+		// 只有手动「立即审查」才会清掉这个标记。
+		if (gate.holdUntilManual) return;
 		if (gate.phase === 'idle' || gate.phase === 'passed' || gate.phase === 'failed') {
 			if (gate.dirty.size === 0) return;
 			// 触发只看两件事：① 主 agent 这一轮已经结束（上面 status === 'idle'）；
@@ -1352,11 +1483,19 @@ function createEngine(ctx) {
 		if (inflight.has(gate.rootSessionId)) {
 			return Response.json({ ok: false, error: '本轮审查还在进行，等它结束。' }, { status: 409 });
 		}
+		// 派遣的「预备期」（解析模型 / 等并发空位）里还没登记 inflight，
+		// 这期间点「立即审查」以前会返回 ok 然后被 dispatch 静默跳过 —— 前端表现为点了没反应。
+		if (pending.has(gate.rootSessionId)) {
+			return Response.json({ ok: false, error: '正在准备本轮审查（解析模型 / 等并发空位），请稍候再点。' }, { status: 409 });
+		}
+		// 手动触发是用户明确的意图：清掉「中止后暂停」的标记。
+		gate.holdUntilManual = false;
 		if (body?.reset === true) {
 			gate.findings = [];
 			gate.counts = { P0: 0, P1: 0, P2: 0 };
 			gate.round = 0;
 			gate.phase = 'idle';
+			gate.blockedNotified = false;
 		}
 		maybeDispatch(gate, { force: true });
 		return Response.json({ ok: true, rootSessionId: gate.rootSessionId });
@@ -1385,14 +1524,20 @@ function createEngine(ctx) {
 	const handleAbort = async (request) => {
 		const body = await readJson(request);
 		const sessionId = String(body?.sessionId ?? '');
-		const entry = inflight.get(rootOf(sessionId));
+		const rootSessionId = rootOf(sessionId);
+		const entry = inflight.get(rootSessionId);
 		if (!entry) return Response.json({ ok: false, error: '这个会话没有进行中的审查。' }, { status: 404 });
+		// 中止 ≠ 失败重试：标记成「暂停到手动触发」，否则主 agent 下一次 idle
+		// 就会把同一批文件再派一轮，用户的中止等于没点。
+		const gate = gateOf(rootSessionId);
+		gate.holdUntilManual = true;
+		touch(gate);
 		try {
 			entry.controller.abort(new Error('用户中止'));
 		} catch {
 			// ignore
 		}
-		return Response.json({ ok: true });
+		return Response.json({ ok: true, holdUntilManual: true });
 	};
 
 	const handleEfforts = async (request) => {
@@ -1539,9 +1684,9 @@ export function apply(ctx) {
 	// 写文件的工具：只做记录，结果/后续都原样放行。
 	ctx.effect(
 		() =>
-			ctx.on('tools/post-execute', (exec, _result, next) => {
+			ctx.on('tools/post-execute', (exec, result, next) => {
 				try {
-					engine.onToolExecuted(exec);
+					engine.onToolExecuted(exec, Boolean(result?.isError));
 				} catch {
 					// 记录失败不影响工具本身。
 				}

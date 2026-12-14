@@ -1,6 +1,6 @@
 # 验收对照（需求 1–6 → 代码 → 运行路径）
 
-包：`dsh-review-gate@0.1.6` · 命名空间 `dsh-review-gate` · 入口 `index.js`（Host）+ `client.js`（Browser）
+包：`dsh-review-gate@0.1.7` · 命名空间 `dsh-review-gate` · 入口 `index.js`（Host）+ `client.js`（Browser）
 
 ## 1. 触发：主 agent 派 agent 写完代码后，插件按设置里的模型独立派 agent 审查
 
@@ -9,7 +9,7 @@
 | 观察写文件 | `index.js` → `apply()` 里 `ctx.on('tools/post-execute', …)` → `engine.onToolExecuted` → `readToolExecution()` + `extractPaths()` → `noteWrite()` | 任何 `write`/`edit`/`multi_edit`/`apply_patch` 工具执行后，把路径记进该根会话的 `gate.dirty` |
 | 记录改动归属（仅日志） | `noteWrite()` 里 `if (sessionId !== root) gate.fromSubagent = true` | `fromSubagent` 只写进流水账与进度面板，默认不参与触发判定 |
 | 等一轮结束 | `engine.onAgentStatus` ← `ctx.on('agent/status', …)`；只处理根会话 `idle` | 子 agent 的空闲被 `parents.has(id)` 过滤 |
-| 决定派遣（与谁写的无关） | `maybeDispatch()` → `dispatch()`；`onAgentStatus` 里 `if (prefs.triggerScope === 'subagent' && !gate.fromSubagent) return;` | 默认 `triggerScope='any'`：`phase ∈ {idle,passed,blocked,failed}` + 本轮有未审改动即派遣，主 agent 亲手写、子 agent 写都算。只有显式改成 `subagent` 才要求改动来自子 agent |
+| 决定派遣（与谁写的无关） | `maybeDispatch()` → `dispatch()`；`onAgentStatus` 里 `if (prefs.triggerScope === 'subagent' && !gate.fromSubagent) return;` | 默认 `triggerScope='any'`：`phase ∈ {idle,passed,failed}` + 本轮有未审改动即派遣（`blocked` 只接受手动「立即审查」，并记一行日志说明），主 agent 亲手写、子 agent 写都算。只有显式改成 `subagent` 才要求改动来自子 agent |
 | 用设置里的模型 | `resolveRoute(prefs, agent)`：①设置里填了 provider+model → 用它；②否则 `sessionRouteOf(agent)` 读 `agent.model.current()`，即**本会话正在用的模型**；③都拿不到才退回 `llm.listProviders()` / `listModels()` 目录首项 | 设置里留空（默认）＝跟随本会话模型，`reasoningEffort` 也继承会话的；`model.source` 记下这一轮用的是哪条路径，UI 与日志都显示 |
 | 独立派遣 | `subagents.startActivation({ provider:'spawn', parent:rootAgent, agentOptions:{provider,model,reasoningEffort}, delivery:'parent' })` | `spawn` = `dsh-subagent-spawn-in-process`，`inheritsParentContext === false`，全新会话 |
 
@@ -79,3 +79,17 @@
 - 宿主加载：`C:\Users\75333\.dsh\logs\desktop-next.log` → `Plugin enable dsh-review-gate: applied`，`plugins.summary … "failed":0`；`review-gate.journal.jsonl` 首行 `{"kind":"apply","ns":"dsh-review-gate","enabled":true}`。
 - 默认提示词：`node -e "import('./prompt-default.mjs')"` → 1604 字符，含 `{{reportContract}}`、`{{files}}` 等占位符；设置页 GET 返回的 `values.prompt` 即该文本，`defaults.prompt` 供"恢复默认"。
 - 语法/加载：`node --check index.js`、`node --check client.js`、`node --check prompt-default.mjs` 全部 exit 0。
+
+## 0.1.7：第 4 轮复审后补的运行路径
+
+| 行为 | 代码位置 | 可验证方式 |
+| --- | --- | --- |
+| 失败的写文件调用不进闸门 | `index.js`：`ctx.on('tools/post-execute', (exec, result, next) => { engine.onToolExecuted(exec, Boolean(result?.isError)); … })` → `onToolExecuted()` 的 `if (failed) { … return; }` | 让 `edit` 用不存在的 `old_string` 失败一次，日志出现「工具 edit 调用失败（result.isError），这次没有文件被改动」而不增加待审计数 |
+| shell 改文件也能触发复审 | `snapshotScope()`（成功后对送审文件做 mtime/size 快照）→ `changedSinceScope()`（`awaiting-fix` 且 `dirty` 为空时比对）→ `addDirty()` | 复审阶段用 `win_bash` 跑 `sed -i` 改一个送审文件，主 agent 空闲后日志出现「检测到 N 个文件在磁盘上被改动（shell / 外部工具），继续复审」并真的派第 N+1 轮 |
+| `todo_write` / `schedule_edit` 不算写文件 | `NOT_FILE_TOOLS` + `isWriteTool()` 首行判断 | 更新待办后 `reviewScope=all` 下也不会出现 `memory` 这个"文件" |
+| 「立即审查」在预备期有明确反馈 | `handleRun()`：`if (pending.has(...)) return 409`；`client.js` 的 `GateEntry.run/abort` 的 `catch` → `setNotice()` → `GateModal(notice)` | 派遣预备期（解析模型 / 等空位）点立即审查，浮层顶部出现「触发失败：正在准备本轮审查…」 |
+| 中止后不自动重派 | `handleAbort()` 置 `gate.holdUntilManual = true`；`onAgentStatus()` 的 `if (gate.holdUntilManual) return;` | 点中止 → 继续对话若干轮 → 不再自动派遣；点「立即审查」后恢复 |
+| blocked 只接受手动触发且留痕 | `onAgentStatus()`：`if (gate.phase === 'blocked') { if (!gate.blockedNotified) pushLog('轮次已用尽…') ; return; }` | 达到 `maxRounds` 后再写代码并空闲，日志出现一次该提示，不派遣 |
+| 浮层键盘可达 | `client.js` `GateModal`：`role:"dialog"` / `aria-modal` / `aria-label` / `ref` 聚焦关闭按钮 / `window.addEventListener('keydown', …, true)` 处理 Esc | Tab 进浮层后按 Esc 关闭 |
+| 轮询不重叠 | `client.js` `usePoll` 的 `busy` ref | 宿主慢响应时，Network 面板里 `/api/review-gate/state` 不出现并发堆积 |
+| 同一文件多写法去重 | `pathKey()` / `addDirty()` / `dropDirty()` | 子 agent 用绝对路径写 `app/index.js`、主 agent 用 `apply_patch` 的相对路径再改，待审计数仍为 1 |

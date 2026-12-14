@@ -121,21 +121,29 @@ window.__ModuleLoader__.load({
 		function usePoll(load, ms) {
 			const [state, setState] = React.useState({ data: null, error: '' });
 			const run = React.useRef(load);
+			// 宿主忙着跑模型时 /state 可能超过轮询间隔才返回；setInterval 会把未完成的
+			// 请求越堆越多（头部 1.5s + 设置页 2s 同时轮询时尤其明显）。上一次没回来就跳过。
+			const busy = React.useRef(false);
 			run.current = load;
 			React.useEffect(() => {
 				let alive = true;
 				const tick = async () => {
+					if (busy.current) return;
+					busy.current = true;
 					try {
 						const data = await run.current();
 						if (alive) setState({ data, error: '' });
 					} catch (error) {
 						if (alive) setState((prev) => ({ data: prev.data, error: error?.message ?? String(error) }));
+					} finally {
+						busy.current = false;
 					}
 				};
 				tick();
 				const timer = setInterval(tick, ms);
 				return () => {
 					alive = false;
+					busy.current = false;
 					clearInterval(timer);
 				};
 			}, [ms]);
@@ -312,7 +320,11 @@ window.__ModuleLoader__.load({
 										h('span', { style: { fontSize: 12, fontWeight: 600 } }, `第 ${record.round} 轮`),
 										record.team ? h('span', { style: { fontSize: 11, opacity: 0.6 } }, '团队协作') : null,
 										h(Counts, { counts: record.counts }),
-										h('span', { style: { fontSize: 11, opacity: 0.6 } }, `${record.error ? '失败' : record.verdict ?? '—'} · ${Math.round((record.durationMs ?? 0) / 1000)}s`),
+										h(
+											'span',
+											{ style: { fontSize: 11, opacity: 0.6 } },
+											`${record.error ? `失败（${record.stopReason ?? 'error'}）` : record.verdict ?? '—'} · ${Math.round((record.durationMs ?? 0) / 1000)}s`,
+										),
 									),
 									record.error ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, record.error) : null,
 									h(Findings, { findings: record.findings }),
@@ -325,8 +337,27 @@ window.__ModuleLoader__.load({
 			);
 		}
 
-		function GateModal({ sessionId, data, error, onClose, onRun, onAbort }) {
+		function GateModal({ sessionId, data, error, notice, onClose, onRun, onAbort }) {
 			const gates = Array.isArray(data?.gates) ? data.gates : [];
+			const closeRef = React.useRef(null);
+			// 键盘可关闭：浮层盖住整个视口后，只有 Esc / 关闭按钮两条出路，
+			// 否则键盘用户会被困在里面（遮罩点击对键盘不可达）。
+			React.useEffect(() => {
+				const onKey = (event) => {
+					if (event.key !== 'Escape') return;
+					event.stopPropagation();
+					onClose?.();
+				};
+				if (typeof window !== 'undefined') window.addEventListener('keydown', onKey, true);
+				try {
+					closeRef.current?.focus?.();
+				} catch {
+					// 焦点转移失败不影响使用。
+				}
+				return () => {
+					if (typeof window !== 'undefined') window.removeEventListener('keydown', onKey, true);
+				};
+			}, [onClose]);
 			const node = h(
 				'div',
 				{
@@ -348,6 +379,9 @@ window.__ModuleLoader__.load({
 				h(
 					'div',
 					{
+						role: 'dialog',
+						'aria-modal': 'true',
+						'aria-label': '交付前独立审查',
 						style: {
 							width: 'min(720px, 92vw)',
 							maxHeight: '78vh',
@@ -364,8 +398,11 @@ window.__ModuleLoader__.load({
 						{ style: { ...row, marginBottom: 12 } },
 						h('strong', { style: { fontSize: 14 } }, '交付前独立审查'),
 						h('span', { style: { ...muted, flex: 1 } }, `会话 ${String(sessionId ?? '').slice(0, 12)}…`),
-						h('button', { style: buttonStyle, onClick: onClose }, '关闭'),
+						h('button', { ref: closeRef, style: buttonStyle, onClick: onClose }, '关闭'),
 					),
+					notice
+						? h('div', { style: { fontSize: 12, color: '#c0392b', marginBottom: 8 } }, notice)
+						: null,
 					error && !data ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, `读取失败：${error}`) : null,
 					gates.length === 0
 						? h('div', { style: muted }, '这个会话还没有审查记录。主 agent 派出子 agent 写完代码、本轮结束后会自动开始第一轮审查；也可以点下面的按钮手动跑一轮。')
@@ -393,6 +430,7 @@ window.__ModuleLoader__.load({
 			const sessionId = props?.sessionId ?? props?.session?.id ?? props?.activeSessionId ?? undefined;
 			const [open, setOpen] = React.useState(false);
 			const [busy, setBusy] = React.useState(false);
+			const [notice, setNotice] = React.useState('');
 			const { data, error } = usePoll(
 				() => request(`/api/review-gate/state${sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ''}`),
 				1500,
@@ -410,19 +448,23 @@ window.__ModuleLoader__.load({
 			const run = async (target, reset) => {
 				if (!target) return;
 				setBusy(true);
+				setNotice('');
 				try {
 					await postJson('/api/review-gate/run', { sessionId: target, reset: reset === true });
 				} catch (error2) {
-					// 失败原因会出现在浮层的 gate.lastError 里，这里不额外弹窗。
+					// 409（正在准备/正在进行）这类 HTTP 错误不会写进 gate.lastError，
+					// 以前这里空 catch，用户看到的是「点了没反应」。
+					setNotice(`触发失败：${error2?.message ?? String(error2)}`);
 				} finally {
 					setBusy(false);
 				}
 			};
 			const abort = async (target) => {
+				setNotice('');
 				try {
 					await postJson('/api/review-gate/abort', { sessionId: target });
-				} catch {
-					// ignore
+				} catch (error2) {
+					setNotice(`中止失败：${error2?.message ?? String(error2)}`);
 				}
 			};
 
@@ -460,6 +502,7 @@ window.__ModuleLoader__.load({
 						sessionId: sessionId ?? gate?.rootSessionId,
 						data,
 						error,
+						notice,
 						onClose: () => setOpen(false),
 						onRun: (target, reset) => {
 							void run(target, reset);

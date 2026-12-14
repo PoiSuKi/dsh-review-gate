@@ -59,15 +59,15 @@ dsh-review-gate/                 ← 仓库根（同时就是插件包根）
 
 ```powershell
 # 宿主内置的插件管理器（GUI 里「插件」页同一个通道）
-plugin_manager install_bundle  target="<解压目录>\dsh-review-gate-0.1.6.tgz"
-# → {stage:"enable", enabled:true, application:"applied", bundle:"dsh-review-gate", version:"0.1.6"}
+plugin_manager install_bundle  target="<解压目录>\dsh-review-gate-0.1.7.tgz"
+# → {stage:"enable", enabled:true, application:"applied", bundle:"dsh-review-gate", version:"0.1.7"}
 ```
 
 **装完先看一眼是不是 Junction**：`<profile>\node_modules\dsh-review-gate` 若 `LinkType=Junction`（指回你的解压目录），说明这是链接安装，删源码目录插件就没了。换成真副本：
 
 ```powershell
 plugin_manager remove_bundle   target="dsh-review-gate"
-plugin_manager install_bundle  target="<解压目录>\dsh-review-gate-0.1.6.tgz"
+plugin_manager install_bundle  target="<解压目录>\dsh-review-gate-0.1.7.tgz"
 # 复核：LinkType 应为空，index.js 与包内一致
 ```
 
@@ -119,7 +119,7 @@ plugin_manager install_bundle  target="<解压目录>\dsh-review-gate-0.1.6.tgz"
    - 插件自己派的审查员（`reviewerIds` 里登记的会话）写入一律忽略，否则审查员的产物会再触发审查，形成回环。
 2. **等主 agent 这一轮结束**：监听 `agent/status`，只在**根会话**转 `idle` 时决策。子 agent 的空闲事件被忽略（`parents.has(id)` 直接 return），所以不会审到半成品。
 3. **按闸门阶段分派**：
-   - `idle` / `passed` / `blocked` / `failed` + 有未审改动 → **首轮审查**；
+   - `idle` / `passed` / `failed` + 有未审改动 → **首轮审查**（`blocked` 不在此列：轮次用尽后只有手动「立即审查」能再派）；
    - `awaiting-fix` + `autoRecheck` + 距上轮 > 15s + 本轮确实有新写入 → **复审**（没改就重审会得到一模一样的报告，没有意义，所以 `dirty.size === 0` 时跳过）。
 
 > **触发与"谁写的代码"无关。** 判定只有两条：① 主 agent 这一轮结束（根会话转 `idle`，即它准备把结果交回给你）；② 本轮有还没审过的改动。代码是主 agent 亲手写的、还是它派子 agent 写的，不改变触发。设置项 `triggerScope` 默认 `any` 就是这个语义；改成 `subagent` 才退回旧行为（只审子 agent 写的代码，主 agent 自己动手的轮次不开闸）。
@@ -212,7 +212,20 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.6（当前交付版）
+### 0.1.7（当前交付版）
+
+- **失败的写文件调用不再算改动**：宿主对抛错/被拒的工具同样会走 `tools/post-execute`（"thrown tools still reach this waterfall as errors"）。沙箱拒绝、`apply_patch` 任一 hunk 不匹配整份被拒、`edit` 的 `old_string` 不存在——这三种情况一个字节都没落地，以前却会进 `dirty`，凭空触发审查，`awaiting-fix` 阶段还会连续白烧复审直到 `blocked`。现在监听器先看 `result.isError`，失败只记一行日志（每条工具一次）（P1-1，第 4 轮）。
+- **shell 改文件也能进闸门**：`win_bash` / `bash` / `pwsh` 里跑 `sed -i`、`git apply`、`prettier --write`、代码生成器时，参数里没有文件路径，工具事件看不见。现在每轮成功审查后对送审文件做 `mtime`/`size` 快照，`awaiting-fix` 阶段发现「没记录到新写入但磁盘变了」就把这些文件放回待审并继续复审，闸门不会再永久卡在「待修改」（P1-2，第 4 轮）。
+- **`todo_write` / `schedule_edit` 不再被当成写文件**：它们命中 `_write$` / `_edit$` 后缀正则，`target:'memory'` 会被当路径（`reviewScope=all` 时最明显）。新增 `NOT_FILE_TOOLS` 显式排除（P2-1）。
+- **「立即审查」在派遣预备期不再静默失败**：`runReview` 解析模型 / 等并发空位期间还没登记 `inflight`，此时点击以前返回 `ok` 再被 `dispatch` 静默跳过。现在 `handleRun` 也检查 `pending` 并返回 409，头部浮层把错误显示在顶部（P2-2）。
+- **团队模式半份报告不再丢掉已解析的 P0**：`stopReason !== 'completed'` 时若上一轮还没有问题清单，就把这一批已解析的 `findings`/`counts` 收下，UI 与下一轮复审都能看到（P2-3）。
+- **「中止」之后不再自动重派**：`handleAbort` 置 `holdUntilManual`，`idle` 分支尊重该标记；只有手动「立即审查」清掉它（P2-4）。
+- **`blocked` 与文档对齐**：README / ACCEPTANCE 的阶段集合改为 `{idle, passed, failed}`，`blocked` 分支补一行日志「轮次已用尽，不再自动派遣」（每个闸门只记一次）（P2-5）。
+- **浮层可键盘关闭**：`GateModal` 补 `role="dialog"` / `aria-modal` / `aria-label`，打开时聚焦「关闭」按钮，Esc 关闭（P2-6，第 4 轮）。
+- **轮询防重叠**：`usePoll` 用 `busy` ref 跳过「上一次还没返回」的 tick，宿主忙时不再堆请求（P2-7）。
+- **同一文件的多写法去重**：`dirty` 入集合前统一归一化（`pathKey()`：反斜杠、盘符、`./`、`cwd` 前缀、大小写），绝对路径与相对路径指向同一文件只算一条，不再挤占 40 个文件的提示词配额（P2-8）。
+
+### 0.1.6
 
 - **结论解析不再"回退"**：只认最后一个 ```json 围栏块，且必须含 `findings` / `verdict`、不能是数组。此前最后一个块有尾逗号时，解析器会往前找到复审提示里回显的旧问题数组，把一份 `fail` 报告判成 `passed`（P1-4）。
 - **空输出 / 半份报告一律不放行**：审查员没有任何文本、或团队模式里只有部分人给出可解析结论时，判定为 `unparsed`（P1-5）；`textOf()` 也接受字符串形态的 `output`。
