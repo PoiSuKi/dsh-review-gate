@@ -179,8 +179,16 @@ function isWriteTool(name) {
 	// 排除名单必须先剥掉前缀再比：宿主会给工具加前缀（`dsh_apply_patch`），只做精确匹配
 	// 时 `dsh_todo_write` / `x_todo_write` 会落到下面的后缀正则，`target:'memory'`
 	// 这种非文件参数就又被当成待审文件。
-	const bare = String(name ?? '').replace(/^[a-z0-9]+_/u, '');
-	if (NOT_FILE_TOOLS.has(name) || NOT_FILE_TOOLS.has(bare)) return false;
+	// 一段不够：MCP 转出来的工具名是 `mcp__srv__todo_write`，只剥第一个下划线段
+	// 会剩 `srv__todo_write`，仍然落到下面的 `_write$` 正则里。也不能一路剥到底再查：
+	// `dsh_todo_write` 剥到 `write` 会掉进 WRITE_TOOLS。所以**每一级**都比一次排除名单。
+	let bare = String(name ?? '');
+	for (;;) {
+		if (NOT_FILE_TOOLS.has(bare)) return false;
+		const next = bare.replace(/^[a-z0-9]+(?:__|_)/u, '');
+		if (next === bare) break;
+		bare = next;
+	}
 	if (WRITE_TOOLS.has(name)) return true;
 	return /(?:^|[_-])(?:write|edit|patch)(?:_file)?$/u.test(name);
 }
@@ -590,8 +598,11 @@ function fileKey(file, cwd) {
 	// `D:/other/x.js`（cwd 之外的真实文件）与相对路径 `other/x.js`
 	// （实为 `D:/DSH WORK/other/x.js`）归一成同一个键：后写入的那个被 addDirty
 	// 当成重复项静默丢弃，永远不进提示词、也永远不会被审。
+	//
+	// 前导 `/` 也不能剥：POSIX 绝对路径 `/etc/x.js` 与相对路径 `etc/x.js`
+	// （实为 `<cwd>/etc/x.js`）是两份文件，剥了就并键 —— 与上面盘符问题是同一类。
+	// `//?/` 前缀已在上面单独处理，这里不需要再动斜杠。
 	const hasDrive = /^[A-Za-z]:[/\\]/u.test(out);
-	if (!hasDrive) out = out.replace(/^\/+/u, '');
 	// 大小写只在 Windows 语义下折叠。Linux / macOS 上 `src/Utils.js` 与 `src/utils.js`
 	// 是两个不同文件，一律小写会把后写入的那个当重复项丢掉。
 	const foldCase = process.platform === 'win32' || hasDrive;

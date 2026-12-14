@@ -362,6 +362,10 @@ test('isWriteTool：写文件判定认别名，不把 todo_write / 浏览器输�
 	for (const name of ['dsh_todo_write', 'dsh_schedule_edit', 'x_memory_write']) {
 		assert.equal(isWriteTool(name), false, name);
 	}
+	// MCP 出来的名字是多段前缀（`mcp__srv__todo_write`），只剥一段会剩
+	// `srv__todo_write`，照样命中 `_write$`。
+	assert.equal(isWriteTool('mcp__srv__todo_write'), false);
+	assert.equal(isWriteTool('mcp__srv__memory_write'), false);
 });
 
 test('carriedFindings：同一文件里编号被复用，靠行号/标题区分', () => {
@@ -385,4 +389,6 @@ test('fileKey：路径写法漂移不产生新键', () => {
 	// cwd 之外的文件不能被折叠成同名相对路径。
 	assert.notEqual(fileKey('D:/other/index.js', cwd), want);
 	assert.notEqual(fileKey('/abs/index.js', ''), want);
+	// POSIX 绝对路径与「同后缀的相对路径」是两份文件，前导 `/` 不能剥。
+	assert.notEqual(fileKey('/etc/x.js', '/home/u/proj'), fileKey('etc/x.js', '/home/u/proj'));
 });

@@ -212,7 +212,233 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.24（当前交付版）
+### 0.1.25（当前交付版）
+
+第 17 轮复审（verdict pass，P0 0 / P1 0 / P2 5）的修复：5 条全部落在「上一轮修了但没修透」的地方。
+
+- **P2-4 删掉不可重入的一次性发布脚本**：`_probe/bump-0.1.23.cjs`（以及同类 `bump-0.1.22.cjs`）仍在，重跑会把 `package.json` 写回旧版本、把 `INSTALL.md` 的历史说明一起改掉、并在 README 插第二个同名段落。它们已被带参数、带幂等守卫的 `_probe/bump.cjs` 取代，直接删除。
+- **P2-5 发布日志不再自欺**：`bump.cjs` 以前在写完 `package.json` 之后才读旧版本号，输出恒为 `bumped 0.1.24 -> 0.1.24`。改为改写前取值。
+- **P2-6 发版说明改成外部文件**：段落正文原本写死在脚本里，下一版会把上一版的说明原样挂到新版本标题下。现在必须传 `notes.md`（`node bump.cjs 0.1.25 notes-0.1.25.md`），缺参数直接报错。
+- **P2-7 POSIX 绝对路径不再并键**：`fileKey()` 对无盘符路径执行 `out.replace(/^\/+/u, '')`，于是 `/etc/x.js` 与相对路径 `etc/x.js`（实为 `<cwd>/etc/x.js`）归一成同一键，后写入的那份被 `addDirty` 当重复项丢掉 —— 既不进提示词也不会被审。与早前修掉的「盘符同盘被剥」是同一类问题，只是触发平台换成 Linux / macOS。现在前导 `/` 一律保留（`//?/` 前缀照旧单独处理）。
+- **P2-8 多段前缀的工具名也走排除名单**：`isWriteTool()` 只剥一段前缀，`mcp__srv__todo_write` 剥成 `srv__todo_write` 后照样命中 `_write# dsh-review-gate · 交付前独立审查闸门
+
+主 agent 在会话里派出子 agent 写完代码之后，插件用**设置里选定的模型**另派一个**独立上下文的审查 agent**，按 P0 / P1 / P2 分级审一遍（逻辑、功能、安全、BUG、UI、性能、可维护性），把可执行的问题清单**直接投递给当前会话的主 agent**；主 agent 修完、本轮结束，插件自动带上一轮的清单**复审**，直到没有阻断级问题（放行）或到达轮数上限（阻塞）。全程进度在会话头部和设置页里实时可见。
+
+设计目标不是"再包一个能调模型的工具"，而是把"交付前的最后一道闸"做成宿主里的一等公民：触发、派遣、回传、复审、放行/阻塞、可视化，都在插件的状态机里，主 agent 不需要额外记得调用什么。
+
+---
+
+## 1. 目录结构
+
+```
+dsh-review-gate/                 ← 仓库根（同时就是插件包根）
+├── package.json                 # 包声明：type:module、dsh.bundle.patch、dsh.client（web 半边）
+├── cordis.patch.yml             # bundle patch 层：插入一行 dsh-review-gate
+├── index.js                     # Host 半边：事件监听、闸门状态机、派遣、HTTP 路由
+├── prompt-default.mjs           # 默认提示词 + 复审块 + 输出契约（设置页预填的就是它）
+├── client.js                    # Browser 半边：设置页整页 + 会话头部进度入口 + 浮层
+├── icon.svg                     # 插件图标
+├── INSTALL.md                   # 安装 / 启用 / 冒烟 / 卸载 / 排错
+├── README.md                    # 本文
+├── LICENSE                      # MIT
+└── docs/
+    ├── ACCEPTANCE.md            # 需求 1–6 与代码/运行路径的逐条对照
+    └── MESSAGE-FORMAT.md        # 回传消息与 JSON 契约的完整样例
+```
+
+仓库里**不含**运行时产物：`review-gate.journal.jsonl`（流水账，装好后生成在 profile 的包目录下）和 `dsh-review-gate-*.tgz`（`npm pack` 产物，走 Releases 下载）。
+
+## 2. 安装
+
+### 2.1 通过 DSH 插件市场来源安装（推荐）
+
+仓库根目录的 `market-index.json` 是一份标准来源清单，登记了本插件的包名、版本、git 源与 commit。把它登记成市场来源，之后升级只要「刷新目录 → 更新」。
+
+1. 打开 **设置 → 插件市场**，点 **「添加标准来源」**；
+2. 在 **「来源清单 URL」** 里粘贴下面任意一条：
+
+   ```
+   https://raw.githubusercontent.com/PoiSuKi/dsh-review-gate/main/market-index.json
+   ```
+
+   访问 `raw.githubusercontent.com` 不通时用 jsDelivr 镜像：
+
+   ```
+   https://cdn.jsdelivr.net/gh/PoiSuKi/dsh-review-gate@main/market-index.json
+   ```
+
+3. 点 **「添加来源」**，在市场顶部的来源选择器里选中刚加的这条，再 **刷新目录**；
+4. 目录里出现 **「dsh-review-gate · 交付前独立审查闸门的插件包」**，点安装；
+5. 装完进 **设置 → 插件** 确认 `dsh-review-gate` 已启用，然后 **完全退出 DSH 再启动**（不是只关窗口）。
+
+> 来源清单只描述「包名 + 版本 + git 源 + commit」，不含脚本、安装命令与鉴权材料，加来源本身不会安装任何东西；安装动作仍由宿主内置的 `plugin_manager` 执行，来源只提供目录。清单按 commit 取归档，因此这台机器需要能访问 `github.com`。
+>
+> 不想暴露外网也可以：把 `market-index.json` 里的 `source.url` 换成内网 git 镜像、`commit` 换成对应提交，再把这个 JSON 放到任意可访问的 HTTPS 地址即可。
+
+刷新页面后应该看到：设置侧栏多出「交付前审查」一页；会话头部 `对话 / 轨迹 / 上下文` 标签行右侧多出「审查」胶囊。
+
+### 2.2 用离线安装包（没有外网 / 不想加来源）
+
+```powershell
+# 宿主内置的插件管理器（GUI 里「插件」页同一个通道）
+plugin_manager install_bundle  target="<解压目录>\dsh-review-gate-<版本>.tgz"
+# → {stage:"enable", enabled:true, application:"applied", bundle:"dsh-review-gate", version:"<版本>"}
+```
+
+**装完先看一眼是不是 Junction**：`<profile>\node_modules\dsh-review-gate` 若 `LinkType=Junction`（指回你的解压目录），说明这是链接安装，删源码目录插件就没了。换成真副本：
+
+```powershell
+plugin_manager remove_bundle   target="dsh-review-gate"
+plugin_manager install_bundle  target="<解压目录>\dsh-review-gate-<版本>.tgz"
+# 复核：LinkType 应为空，index.js 与包内一致
+```
+
+### 2.3 手工安装（完全离线）
+
+1. 把包解到 `<profile>\node_modules\dsh-review-gate`（`<profile>` 一般是 `%USERPROFILE%\.dsh\profiles\desktop`）；
+2. 编辑 `<profile>\package.json`：`dependencies` 加 `"dsh-review-gate": "file:<tgz 绝对路径>"`，`dsh.profile.bundles` 数组末尾加 `"dsh-review-gate"`；
+3. 完全退出 Harness 再启动。
+
+> 依赖：只用到 `@deepseek-ai/schemastery`（由宿主 profile 提供）。`engines.dsh >= 0.1.0`，Node ≥ 22。
+
+## 3. 设置页新增的配置项
+
+设置 → 侧栏「交付前审查」（`settings.section`，order 55）。所有字段都声明为 `.volatile()`，通过 `settings.update(<短 ns>, patch)` 落盘，命名空间就是 loader 行的短 id `dsh-review-gate`。
+
+| 配置项 | 类型 / 取值 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `enabled` | boolean | `true` | 交付前审查总开关。关掉后不再自动派遣，手动「立即审查」也会被拦。 |
+| `provider` | string | `""`（自动） | 审查模型供应商，选项来自 `llm.listProviders()`。 |
+| `model` | string | `""`（自动） | 审查模型，选项来自 `llm.listModels(provider)`。**两个都留空 = 跟随当前会话正在用的模型**（读 `agent.model.current()`，与主 agent 派子 agent 时继承模型走的是同一条路）；只有读不到会话模型，才退回目录首项。`gate.model.source` 会记下这一轮用的是哪条路径。 |
+| `reasoningEffort` | string | `""`（模型默认） | 推理等级，选项来自 `llm.resolveModelInfo(provider, model).reasoning.efforts`；换了模型会重新拉。 |
+| `team` | boolean | `false` | **智能体团队协作**：并行派 3 名审查员，分别侧重「逻辑/功能/BUG」「安全/性能」「UI/可维护性」，再由插件按 `severity+file+line+title` 合并去重。 |
+| `blockOn` | string | `"P0,P1"` | 阻断等级。选中的等级只要还有 `open`/`unverified` 条目就不放行。 |
+| `maxRounds` | number 1–6 | `3` | 最多复审几轮；到上限仍有阻断问题 → `blocked`，停止自动复审。 |
+| `prompt` | string ≤ 24000 | `DEFAULT_PROMPT` | 审查提示词模板，开箱即用的完整提示词已预填（7 个维度 + 分级标准 + 输出契约）。 |
+| `autoRecheck` | boolean | `true` | 主 agent 改完、本轮结束时是否自动复审。关掉就只能手动点「立即审查」。 |
+| `triggerScope` | string | `"any"` | 触发范围。`any`＝本轮结束时有未审改动就审，**不看代码是谁写的**；`subagent`＝只有改动来自子 agent 才开闸（旧行为）。 |
+| `reviewScope` | string | `"code"` | 审查范围。`code`＝只审代码文件（前端/后端/脚本/配置等近乎所有语言与扩展名，见下表）；`all`＝本轮写过的所有文件都审。**写 README、Word/PDF、表格、图片不触发审查。** |
+
+「只审代码」只看**文件名**（`isCodeFile()`），不看目录 —— 所以 `src/README.md` 不算代码，`docs/api.ts` 算：
+
+| 类别 | 覆盖的扩展名 / 文件名 |
+| --- | --- |
+| 前端 | `.js .mjs .cjs .jsx .ts .mts .cts .tsx .vue .svelte .astro .html .css .scss .sass .less .styl .pug .ejs .hbs .twig .erb` |
+| 后端 / 系统 / 移动 | `.py .rb .php .java .kt .kts .scala .groovy .go .rs .c .h .cc .cpp .hpp .cs .fs .vb .swift .m .mm .dart .lua .pl .r .jl .ex .erl .hs .clj .sol .zig .nim .asm .s` |
+| 脚本 | `.sh .bash .zsh .fish .ps1 .psm1 .bat .cmd .awk .tcl .vbs` |
+| 配置 / 数据 / 基础设施 | `.json .yml .yaml .toml .ini .cfg .conf .properties .env .xml .plist .tf .tfvars .hcl .nix .gradle .cmake .sql .graphql .proto .thrift` |
+| 无扩展名 | `Dockerfile Makefile CMakeLists.txt Gemfile Podfile Vagrantfile Jenkinsfile Procfile Justfile .gitignore .dockerignore .editorconfig .npmrc .env .env.* package.json tsconfig.json requirements.txt pyproject.toml go.mod Cargo.toml pnpm-lock.yaml` |
+
+**不审**：`.md .txt .rst .docx .doc .pdf .pptx .xlsx .csv`、图片、音视频、压缩包、设计稿。一批写入里没有代码文件时整批跳过，日志会留一行 `跳过 N 个非代码文件（当前是「只审代码」…）`。
+
+页面上还有「填入默认提示词 / 恢复默认并保存 / 保存提示词」三个按钮，以及一个**实时刷新的审查进度区**（每 2 秒）：每个闸门的阶段徽标、第几轮、P0/P1/P2 计数、审查范围、逐条问题与建议、历史轮次可展开、插件事件日志。
+
+## 4. 触发条件
+
+不是"调一次模型"，是三条宿主事件串起来的判定：
+
+1. **记录写入**：`tools/post-execute` 观察 `write` / `edit` / `multi_edit` / `apply_patch` / `patch` 等写文件工具，从参数里抠 `file_path` / `path` / `files[]`，把文件记到该会话所属的闸门（`dirty` 集合）。**谁写的都记**——主 agent 自己写的、它派的子 agent 写的，一视同仁；`fromSubagent` 只作为日志字段，默认不参与判定。
+   - 插件自己派的审查员（`reviewerIds` 里登记的会话）写入一律忽略，否则审查员的产物会再触发审查，形成回环。
+2. **等主 agent 这一轮结束**：监听 `agent/status`，只在**根会话**转 `idle` 时决策。子 agent 的空闲事件被忽略（`parents.has(id)` 直接 return），所以不会审到半成品。
+3. **按闸门阶段分派**：
+   - `idle` / `passed` / `failed` + 有未审改动 → **首轮审查**（`blocked` 不在此列：轮次用尽后只有手动「立即审查」能再派）；
+   - `awaiting-fix` + `autoRecheck` + 距上轮 > 15s + 本轮确实有新写入 → **复审**（没改就重审会得到一模一样的报告，没有意义，所以 `dirty.size === 0` 时跳过）。
+
+> **触发与"谁写的代码"无关。** 判定只有两条：① 主 agent 这一轮结束（根会话转 `idle`，即它准备把结果交回给你）；② 本轮有还没审过的改动。代码是主 agent 亲手写的、还是它派子 agent 写的，不改变触发。设置项 `triggerScope` 默认 `any` 就是这个语义；改成 `subagent` 才退回旧行为（只审子 agent 写的代码，主 agent 自己动手的轮次不开闸）。
+
+此外的入口：设置页与会话头部浮层里的「立即审查」「重开闸门（清空历史问题）」「中止」。手动触发走 `POST /api/review-gate/run`，`force: true` 绕过 `enabled` 之外的判定。
+
+## 5. 派遣细节（为什么它"独立"）
+
+```js
+const activation = await ctx.get('subagents').startActivation({
+  provider: 'spawn',                    // dsh-subagent-spawn-in-process：inheritsParentContext = false
+  label: `独立代码审查 · 第 ${round} 轮`,
+  prompt: [{ type: 'text', text }],    // 模板渲染后的完整提示词
+  parent: rootAgent,                   // 当前会话的主 agent
+  cwd: gate.cwd,
+  agentOptions: { provider, model, reasoningEffort },   // ← 设置里选定的模型
+  signal,                              // 超时 20 分钟 / 手动中止
+  delivery: 'parent',                  // 结果作为消息投递给主 agent
+});
+```
+
+- **不复用主会话上下文**：`spawn` provider 的 `inheritsParentContext === false`，是全新会话；不是 `fork`。
+- **独立模型**：`agentOptions` 直接指定供应商/模型/推理等级，与主 agent 自己的模型无关。
+- **只读**：提示词明确「不要修改被审文件、不要 commit/push、不要删除文件」，产出只有判断与建议；因此不会覆盖主 agent 或其它审查子 agent 的结论。
+
+## 6. 回传的消息格式
+
+审查员的最终回复被原样投递（`delivery: 'parent'`）给主 agent，形如：
+
+```
+## 结论：fail · P0 1 / P1 2 / P2 3
+
+### P0
+- **P0-1** `user-store.js:27` 用 eval 解析外部输入
+  现象：`USER_QUERY` 直接进 `eval`，任何能写环境变量的人即可执行任意代码。
+  建议：改成 `URLSearchParams` 解析的键值对白名单，不要 eval。
+
+### P1
+- **P1-2** `user-store.js:41` `loadAll()` 漏了 await
+  …
+
+```json
+{"reviewId":"rg-1-a3f9k","round":1,"verdict":"fail",
+ "counts":{"P0":1,"P1":2,"P2":3},
+ "findings":[{"id":"P0-1","severity":"P0","file":"user-store.js","line":27,
+   "title":"用 eval 解析外部输入","detail":"…","suggestion":"…","status":"open"}]}
+```
+```
+
+插件从这个末尾 ```json 块读三样东西：`verdict`、`counts`、`findings[]`（`severity` + `status`）。`counts` 由插件**重新计算**（`status !== 'fixed'` 的条目按严重度累加）而不是信任模型自报，避免自评漂移。
+
+## 7. 复审闭环与「修改完成」判定
+
+- 主 agent 改完 → 本轮结束（`agent/status: idle`）→ 闸门处于 `awaiting-fix` 且确有新写入 → 自动派下一轮，提示词里带上上一轮的 `findings`（`RECHECK_BLOCK`），要求逐条给 `status`：
+  - `fixed`：已修且**验证过**（能指出改在哪、跑了什么）；
+  - `open`：没修或修不完整；
+  - `unverified`：无法从代码/运行结果确认。
+- **判定**：`countOpen(findings)` 里，`blockOn`（默认 P0、P1）任意一级 > 0 → 不放行；全部为 0 → `passed`，并清空问题清单（这一批改动出闸）。
+- `round >= maxRounds` 且仍有阻断问题 → `blocked`，停止自动复审，等人看。
+- 审查失败（模型不可用、并发满、超时、中止）→ `failed` + `lastError`，不推进轮次；主 agent 下次空闲或手动点一次会重试。
+- 审查期间新写的文件**不会**被这一轮"消费"掉：`reviewedDirty` 只清除本轮真正审过的路径，剩下的留到下一轮。
+
+## 8. 与其它审查不冲突
+
+| 风险 | 处理 |
+| --- | --- |
+| 抢占并发，卡住主 agent 派的活 | 派遣前 `subagents.capacityOf(agent)`，只在 `running < max(1, limit-1)` 时才派（**始终给主 agent 留一个空位**），不够就每 2.5s 退避、最多等 90s，超时就本轮跳过并记账 |
+| 审查员被自己的事件再触发，形成回环 | `reviewerIds` 登记每个自己派出的 `childId`，`subagent/end`、`tools/post-execute`、`agent/status` 三个入口都先过滤 |
+| 覆盖别人的结论 | 从不调用 `interrupt` / `selectModel` 操作别人的会话；只往自己的新会话里写；产物是建议文本，不是文件 |
+| 审到半成品 | 只在根会话 `idle` 时派；子 agent 结束只做记账 |
+| 与主 agent 自己的自审重复烧钱 | `enabled` / `autoRecheck` 两个开关；`awaiting-fix` 时若无新写入直接跳过复审 |
+
+## 9. 进度可视化
+
+- **会话头部入口**：`conversation.session.header.utilities`（order 45），就在「对话 / 轨迹 / 上下文」这一行右侧。胶囊显示阶段与阻断计数（`审查…` / `审查 3`），点击打开浮层：阶段、第几轮、P0/P1/P2、审查范围、逐条问题、历史轮次、事件日志，以及「立即审查 / 重开闸门 / 中止」。
+- **设置页进度区**：同样的信息，按最近更新时间列出最多 20 个闸门。
+- **数据源**：`GET /api/review-gate/state[?sessionId=…]`，客户端 1.5s（头部）/ 2s（设置页）轮询；`POST /api/review-gate/run`、`POST /api/review-gate/abort` 操作。
+- **无鉴权排障**：Host 进程把关键节点写进 `review-gate.journal.jsonl`（`apply` / `log` / `idle`），浏览器拿不到 token 时也能确认"到底有没有触发"。
+
+## 10. 验收对照
+
+见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)：需求 1–6 每一条都对应到具体事件、函数与可操作的运行路径。
+
+## 11. 已知边界
+
+- `conversation.session.header.utilities` 的 props 在不同 Host 版本上形状不完全一致；取不到 `sessionId` 时，头部入口会退化成显示"全局最近更新的那个闸门"，功能不受影响。
+- 审查员拿到的 `cwd` 取自闸门记录（主会话工作目录）；若宿主没有下发 `cwd`，提示词会要求审查员自己用 `git status` / 修改时间定位改动。
+- 供应商目录为空（没配任何 key）时，派遣会失败并写明原因；设置页选完模型即可恢复。
+- 沙箱环境里审查员跑 `node --test` 可能因 `spawn EPERM` 起不来子进程——这是环境限制，提示词要求它区分「代码缺陷」与「环境缺失」，不要让前者冒充后者。
+
+## 12. 更新日志（Changelog）
+
+，`target:'memory'` 又进待审清单。改成逐级剥、**每一级都比一次**排除名单 —— 若一路剥到底再查，`dsh_todo_write` 会剥成 `write` 反而掉进写文件白名单。
+
+测试：`node --test` **15 项全过**（`isWriteTool` 用例补 `mcp__srv__todo_write` / `mcp__srv__memory_write`，`fileKey` 用例补 `/etc/x.js` 与 `etc/x.js` 不同键）。
+
+### 0.1.24
 
 第 16 轮复审（P0 0 / P1 3 / P2 4）的修复，全部落在插件自身的判定逻辑上：
 
