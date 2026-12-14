@@ -477,7 +477,15 @@ function extractJsonBlock(text) {
 	// 逐字符找花括号：不用正则，既省一次全文扫描，也免得正则里的 `{` 被误当成控制字符。
 	for (let index = 0; index < text.length; index += 1) if (text.charCodeAt(index) === 123) starts.add(index);
 	const ordered = [...starts].sort((a, b) => b - a);
-	for (const start of ordered.slice(0, 5000)) {
+	// 预筛：一份 28k 字符、满是代码片段却没给结论的报告有几千个左花括号，每个都从该点
+	// 扫到文末是 O(n²)（≈1.4 亿次字符比较），而且同步跑在宿主主线程上 —— 那段时间
+	// 所有工具调用和 UI 轮询都被卡住。结论对象的键一定出现在对象开头，扫不到的直接跳过。
+	let tried = 0;
+	for (const start of ordered) {
+		if (tried >= 400) break;
+		const head = text.slice(start, start + 200);
+		if (!head.includes('"findings"') && !head.includes('"verdict"')) continue;
+		tried += 1;
 		const parsed = tryStart(start);
 		if (parsed) return parsed;
 	}
@@ -519,6 +527,40 @@ function countOpen(findings) {
 		counts[item.severity] = (counts[item.severity] ?? 0) + 1;
 	}
 	return counts;
+}
+
+/**
+ * 重载接管时判断一条待审文件是否还值得保留。
+ * cwd 未知时相对路径**无处可解析**（宿主 apply_patch 的参数就是相对 Session cwd 的路径），
+ * 这不代表文件不存在：在这里剔除等于静默漏审。保留它们，等首轮 runReview 拿到 cwd 再核对。
+ */
+function keepOnHydrate(row, file, absOf, isFile) {
+	const value = String(file ?? '').replaceAll('\\', '/').trim();
+	const absolute = value.startsWith('/') || value.startsWith('//') || /^[A-Za-z]:\//u.test(value);
+	if (!row?.cwd && !absolute) return true;
+	try {
+		return isFile(absOf(row, file));
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * 由计数与审查员自述推导本轮结论。
+ * 团队模式下「A 写 fail、B 写 pass」不能互相覆盖 —— 后写的那份会把前一份的 fail 抹掉，
+ * 于是「fail + 只有 P2」被记成 pass 且丢掉 nonBlockingOnly 标记，
+ * 「fail 却 0 条 findings」还会绕过不可解析检查直接放行。结论只由计数推导，
+ * 自述的 fail 只用来打标与兜住「fail 却什么都没给」这种自相矛盾。
+ */
+function mergeVerdict({ parsedOk, openCount, blockingCount, anyFail }) {
+	if (!parsedOk) return { verdict: 'unparsed', nonBlockingOnly: false };
+	if (openCount > 0) {
+		if (blockingCount > 0) return { verdict: 'fail', nonBlockingOnly: false };
+		return { verdict: 'pass', nonBlockingOnly: anyFail };
+	}
+	// 判了 fail 却一条未修问题都没有：不能因为计数为 0 就放行。
+	if (anyFail) return { verdict: 'unparsed', nonBlockingOnly: false };
+	return { verdict: 'pass', nonBlockingOnly: false };
 }
 
 /**
@@ -863,7 +905,11 @@ function createEngine(ctx) {
 		// 当成重复项静默丢弃，永远不进提示词、也永远不会被审。
 		const hasDrive = /^[A-Za-z]:[/\\]/u.test(out);
 		if (!hasDrive) out = out.replace(/^\/+/u, '');
-		return out.toLowerCase();
+		// 大小写只在 Windows 语义下折叠。Linux / macOS 上 `src/Utils.js` 与 `src/utils.js`
+		// 是两个不同文件，一律小写会把后写入的那个当重复项丢掉：既进不了提示词，
+		// 也不进 scopeStat，主 agent 改它永远不会触发复审。
+		const foldCase = process.platform === 'win32' || hasDrive;
+		return foldCase ? out.toLowerCase() : out;
 	};
 
 	/** 把文件加进待审集合；返回是否是新增（用于计数）。 */
@@ -936,6 +982,9 @@ function createEngine(ctx) {
 		rootSessionId: gate.rootSessionId,
 		phase: gate.phase,
 		round: gate.round,
+		// 尝试过的轮次（失败也算）：前端拿它显示「第 N 轮」，只看 round 的话
+		// 一轮都没成时永远显示「第 0 轮」。
+		attemptedRound: gate.attemptedRound ?? 0,
 		cwd: gate.cwd,
 		dirty: [...gate.dirty],
 		dirtyAt: gate.dirtyAt,
@@ -1005,16 +1054,21 @@ function createEngine(ctx) {
 			if (!row?.rootSessionId || gates.has(row.rootSessionId)) continue;
 			// 另一台机器 / 改名 / 临时目录留下的条目在这里剔掉：文件都不在了还挂着待审，
 			// 会让闸门每轮都派遣一次、审查员每次都报告「文件不存在」。
+			// 状态里没记 cwd（首轮派遣前落盘的条目）时先用宿主里的 agent 回填：
+			// 否则下面的相对路径连解析都没法解析，只能靠 keepOnHydrate 保守保留。
+			if (!row.cwd) {
+				const agent = resolveAgent(service('agents'), row.rootSessionId);
+				const cwd = agent?.session?.header?.cwd ?? agent?.cwd ?? agent?.options?.cwd ?? agent?.session?.cwd;
+				if (typeof cwd === 'string' && cwd.length > 0) row.cwd = cwd;
+			}
 			const listed = Array.isArray(row.dirty) ? row.dirty : [];
 			// 路径来自工具参数，不受插件控制：ENOTDIR / EACCES / 含 NUL 的路径都会让 statSync 抛出。
 			// hydrate 在 apply 里同步跑，抛在这里就是整个插件不加载（路由与 UI 一起消失）。
-			const existsFile = (file) => {
-				try {
-					return statSync(absOf(row, file), { throwIfNoEntry: false })?.isFile() ?? false;
-				} catch {
-					return false;
-				}
-			};
+			// cwd 未知 + 相对路径：这条路径**根本没法解析**，不代表文件不存在。
+			// apply_patch 的参数就是相对 Session cwd 的路径，而 gate.cwd 要到首轮派遣
+			// 才赋值 —— 于是「子 agent 写完代码 → 插件重载 → 主会话 idle」这条最常见的
+			// 路径上，整批改动会被当成「另一台机器留下的条目」静默剔掉，永远不审。
+			const existsFile = (file) => keepOnHydrate(row, file, absOf, (target) => statSync(target, { throwIfNoEntry: false })?.isFile() ?? false);
 			const alive = listed.filter(existsFile);
 			if (alive.length !== listed.length) {
 				journal('hydrate-drop', { rootSessionId: row.rootSessionId, dropped: listed.filter((file) => !alive.includes(file)).slice(0, 10) });
@@ -1051,6 +1105,13 @@ function createEngine(ctx) {
 		if (reviewerIds.has(sessionId)) return;
 		const root = rootSessionOf(sessionId);
 		const gate = gateOf(root);
+		// 尽早把工作目录记下来：首轮派遣之前落盘的状态如果 cwd 为空，重载接管时
+		// 相对路径的待审文件就没法核对（见 keepOnHydrate），只能先保留。
+		if (!gate.cwd) {
+			const agent = resolveAgent(service('agents'), sessionId) ?? resolveAgent(service('agents'), root);
+			const cwd = agent?.session?.header?.cwd ?? agent?.cwd ?? agent?.options?.cwd ?? agent?.session?.cwd;
+			if (typeof cwd === 'string' && cwd.length > 0) gate.cwd = cwd;
+		}
 		// 审查范围：默认「只审代码」——写 README / Word / 设计稿这类文件不惊动审查员；
 		// 想连文档一起审就把设置里的 reviewScope 改成 'all'。
 		const scope = readPrefs(ctx).reviewScope;
@@ -1210,7 +1271,10 @@ function createEngine(ctx) {
 			if (!Number.isFinite(limit) || limit <= 0) return true;
 			// 团队模式要一次占 3 个位：只保证 1 个空位就放行，第 2/3 名会被宿主按容量拒掉，
 			// 然后被记成一次失败、累加 failStreak，最后提示「请换模型」——方向完全错了。
-			if (running + need <= Math.max(1, limit - 1)) return true;
+			// 余量按「上限能承受多少」算：`Math.max(1, limit - 1)` 在 limit=3、need=3 时
+			// 右侧只有 2，恒不成立，只能空等到超时；need 已被调用方降到 ≤ limit。
+			const reserve = Math.min(1, Math.max(0, limit - need));
+			if (running + need <= limit - reserve) return true;
 			await new Promise((resolve) => setTimeout(resolve, CAPACITY_WAIT_MS));
 		}
 		return false;
@@ -1375,7 +1439,17 @@ function createEngine(ctx) {
 		);
 
 		const startedAt = now();
-		const teamCount = prefs.team ? 3 : 1;
+		let teamCount = prefs.team ? 3 : 1;
+		// 团队模式要一次占 3 个并发位。上限本身 < 3 时永远等不到空位，空等 90 秒后
+		// 报「宿主并发已满（别的 agent 占着）」—— 把「上限不够用」说成「别人在占」，
+		// 排障方向完全错。这里先降级成单审查员，并在日志里说明。
+		if (teamCount > 1) {
+			const cap = Number(service('subagents')?.capacityOf?.(agent)?.limit ?? 0);
+			if (Number.isFinite(cap) && cap > 0 && teamCount > cap) {
+				pushLog(`并发上限 ${cap} 不足以一次派 ${teamCount} 名审查员，本轮按单审查员审查`);
+				teamCount = 1;
+			}
+		}
 		const activations = [];
 
 		try {
@@ -1435,6 +1509,7 @@ function createEngine(ctx) {
 			// 一个说已放行。统一成 pass，并在记录里留个标记让人知道这是仅建议项。
 			let nonBlockingOnly = false;
 			let parsedCount = 0;
+			let anyFail = false;
 			for (const [index, result] of results.entries()) {
 				// 取第一个非 completed 的原因：团队模式下「一个被中止 + 一个正常」，
 				// 不能因为循环顺序把真实原因冲掉。
@@ -1442,7 +1517,7 @@ function createEngine(ctx) {
 				const parsed = extractJsonBlock(reports[index]);
 				if (parsed) parsedCount += 1;
 				const list = normalizeFindings(parsed?.findings);
-				if (String(parsed?.verdict ?? '').toLowerCase() === 'pass') verdict = 'pass';
+				if (String(parsed?.verdict ?? '').toLowerCase() === 'fail') anyFail = true;
 				for (const item of list) {
 					const key = `${item.severity}|${item.file}|${item.line}|${item.title}`;
 					if (seen.has(key)) continue;
@@ -1473,18 +1548,17 @@ function createEngine(ctx) {
 			const hasText = reports.some((report) => report.trim().length > 0);
 			if (parsedCount === 0) {
 				verdict = hasText ? 'unparsed' : stopReason === 'completed' ? 'empty' : 'unknown';
-			} else if (findings.length > 0) {
+			} else {
 				// 阻断等级是可配置的：只勾 P0 的人不该因为一条 P1 被拦下，也不该看到
 				// 「审查员说 fail、闸门说已放行」这种自相矛盾的组合。
+				// 「还有没有未修问题」按 status 数，不能按数组长度：复审轮报告把旧问题
+				// 全标成 fixed 时 findings.length 仍然 > 0，那会把「已修完」标成
+				// 「问题全在不阻断等级」。
+				const openCount = findings.filter((item) => item.status !== 'fixed').length;
 				const blockingCount = (gate.blockOn ?? ['P0', 'P1']).reduce((sum, severity) => sum + (counts[severity] ?? 0), 0);
-				if (blockingCount > 0) {
-					verdict = 'fail';
-				} else if (verdict !== 'pass') {
-					verdict = 'pass';
-					nonBlockingOnly = true;
-				}
-			} else if (verdict === 'unknown') {
-				verdict = 'pass';
+				const merged = mergeVerdict({ parsedOk: true, openCount, blockingCount, anyFail });
+				verdict = merged.verdict;
+				nonBlockingOnly = merged.nonBlockingOnly;
 			}
 			// 团队模式下「一份说 pass、另一份没给结论」不等于通过：每一份报告都要能解析。
 			if (parsedCount > 0 && parsedCount < results.length) {
@@ -1654,10 +1728,17 @@ function createEngine(ctx) {
 		if (!prefs.enabled && !options.force) return;
 		if (gate.dirty.size === 0 && gate.findings.length === 0 && !options.force) return;
 		void dispatch(gate, options).catch((error) => {
+			const message = error?.message ?? String(error);
 			gate.phase = 'failed';
-			gate.lastError = error?.message ?? String(error);
+			gate.lastError = message;
+			// 派遣前的失败（没有可用模型 / 找不到 agent / provider 起不来）走的是这条
+			// 路径，以前只记状态、不计失败数：下一次空闲原样重试，日志随空闲次数线性增长，
+			// 用户看到的是一遍遍同样的报错。这里接上已有的退避逻辑（并发限制除外）。
+			if (!/并发已满/u.test(message)) {
+				gate.failStreak = (gate.failStreak ?? 0) + 1;
+			}
 			touch(gate);
-			pushLog(`派遣失败：${gate.lastError}`);
+			pushLog(`派遣失败：${gate.lastError}${gate.failStreak >= 3 ? `（连续失败 ${gate.failStreak} 次，已暂停自动派遣，请检查设置或模型后手动「立即审查」）` : ''}`);
 		});
 	};
 
@@ -1734,6 +1815,10 @@ function createEngine(ctx) {
 		if (!sessionId) return;
 		const id = String(sessionId);
 		if (parents.has(id)) return; // 子 agent 的空闲与本闸门无关。
+		// 审查员自己也会 idle。它通常能在 parents 里查到（subagent/start 记的），
+		// 但宿主对 maintenance 类激活不发 subagent/start：漏了这一行就会给审查员
+		// 新建一个永远没人处理的空闸门，还顺手写进状态文件。
+		if (reviewerIds.has(id)) return;
 		if (status !== 'idle') return;
 		const gate = gateOf(id);
 		if (inflight.has(id)) return;
@@ -1852,6 +1937,7 @@ function createEngine(ctx) {
 				rootSessionId: gate.rootSessionId,
 				phase: gate.phase,
 				round: gate.round,
+				attemptedRound: gate.attemptedRound ?? 0,
 				maxRounds: gate.maxRounds,
 				blockOn: gate.blockOn,
 				counts: gate.counts,

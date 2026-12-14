@@ -122,6 +122,8 @@ const names = [
 	'normalizeFindings',
 	'countOpen',
 	'pathKey',
+	'keepOnHydrate',
+	'mergeVerdict',
 ];
 const prelude = [
 	'SEVERITIES',
@@ -150,6 +152,8 @@ const {
 	normalizeFindings,
 	countOpen,
 	pathKey,
+	keepOnHydrate,
+	mergeVerdict,
 } = scope;
 
 const FENCE = String.fromCharCode(96, 96, 96);
@@ -268,4 +272,36 @@ test('pathKey 把同一文件的三种写法归一到同一个键', () => {
 	assert.equal(pathKey(gate, 'D:/other/x.js'), 'd:/other/x.js');
 	// cwd 为空（首轮还没拿到工作目录）时更要保守：绝对路径保留盘符，相对路径保持原样。
 	assert.notEqual(pathKey({ cwd: '' }, 'D:/other/x.js'), pathKey({ cwd: '' }, 'other/x.js'));
+});
+
+test('keepOnHydrate：cwd 未知时相对路径保留，别把没解析过的当成不存在', () => {
+	const abs = (row, file) => `${row.cwd}/${file}`;
+	const missing = () => false;
+	// 最要命的路径：子 agent 用 apply_patch（相对路径）写完 → 插件重载 → 主会话 idle。
+	// 此时 gate.cwd 还没被赋值，相对路径无处可解析，剔除等于静默漏审。
+	assert.equal(keepOnHydrate({}, 'dsh-review-gate/index.js', abs, missing), true);
+	assert.equal(keepOnHydrate({ cwd: '' }, 'src/app.ts', abs, missing), true);
+	// 绝对路径可以直接判存在性：cwd 未知也能解析。
+	assert.equal(keepOnHydrate({}, 'D:/x/y.js', abs, missing), false);
+	// cwd 已知时才是真的核对：文件没了就该剔掉（另一台机器留下的条目）。
+	assert.equal(keepOnHydrate({ cwd: 'D:/w' }, 'src/app.ts', abs, missing), false);
+	assert.equal(keepOnHydrate({ cwd: 'D:/w' }, 'src/app.ts', abs, () => true), true);
+	// 解析本身抛错（含 NUL 的路径 / EACCES）不能把整个 apply 带崩。
+	assert.equal(keepOnHydrate({ cwd: 'D:/w' }, 'src/app.ts', () => {
+		throw new Error('EACCES');
+	}, () => true), false);
+});
+
+test('mergeVerdict：结论只由计数推导，团队报告不互相覆盖', () => {
+	// A 写 fail + 只有 P2，B 写 pass：不能因为 B 后到就把 A 的 fail 抹掉，
+	// 也不能丢掉「审查员判了 fail、但问题全在不阻断等级」这个标注。
+	assert.deepEqual(mergeVerdict({ parsedOk: true, openCount: 2, blockingCount: 0, anyFail: true }), { verdict: 'pass', nonBlockingOnly: true });
+	// 有阻断等级就是 fail，与谁先谁后无关。
+	assert.deepEqual(mergeVerdict({ parsedOk: true, openCount: 1, blockingCount: 1, anyFail: true }), { verdict: 'fail', nonBlockingOnly: false });
+	// 判了 fail 却一条未修问题都没给：自相矛盾，不能放行。
+	assert.deepEqual(mergeVerdict({ parsedOk: true, openCount: 0, blockingCount: 0, anyFail: true }), { verdict: 'unparsed', nonBlockingOnly: false });
+	// 复审轮把旧问题全标成 fixed：openCount 为 0，不该打成 nonBlockingOnly（那是「等级低」，不是「已修」）。
+	assert.deepEqual(mergeVerdict({ parsedOk: true, openCount: 0, blockingCount: 0, anyFail: false }), { verdict: 'pass', nonBlockingOnly: false });
+	// 一份都解析不出来：宁可判不可解析，也不能放行。
+	assert.deepEqual(mergeVerdict({ parsedOk: false, openCount: 0, blockingCount: 0, anyFail: false }), { verdict: 'unparsed', nonBlockingOnly: false });
 });

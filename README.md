@@ -212,7 +212,22 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.20（当前交付版）
+### 0.1.21（当前交付版）
+
+第 13 轮复审（P0 0 / P1 1 / P2 9）后的修复：
+
+- **P1：重载接管时把相对路径的待审文件当成「已不存在」剔掉**（`hydrateState`）。`gate.cwd` 要到首轮派遣才赋值，而 `apply_patch` 抠出来的就是相对 Session cwd 的路径；于是「子 agent 写完 → 插件重载 → 主会话空闲」这条最常见的路径上，整批改动被静默漏审，只留一条 shellHint。现在抽出纯函数 `keepOnHydrate(row, file, absOf, isFile)`：cwd 未知且路径是相对的就**保留**，判断推到拿到 cwd 之后；并在 `noteWrite` 与 `hydrateState` 两处从宿主 agent 尽早回填 `gate.cwd`。
+- **P2：团队模式里后到的 `pass` 会覆盖别人的 `fail`**。新增纯函数 `mergeVerdict({ parsedOk, openCount, blockingCount, anyFail })`，结论只由计数推导，审查员自述的 fail 只用于打 `nonBlockingOnly` 标与兜住「判了 fail 却一条问题都没给」（判 `unparsed`，不放行）。
+- **P2：复审轮把旧问题全标成 `fixed` 时也被打成 `nonBlockingOnly`**。按 `status !== "fixed"` 的条数判断，而不是按数组长度。
+- **P2：`pathKey` 一律小写，大小写敏感文件系统上会把两个文件并成一个**。现在只在 Windows 语义（`process.platform === "win32"` 或带盘符）下折叠。
+- **P2：团队模式在并发上限 ≤ 3 时永远等不到空位**，空等 90 秒后报「宿主并发已满」，把「上限不够用」说成「别人在占」。现在先看 `capacityOf(agent).limit`，不够就降级成单审查员并写清日志；`waitForCapacity` 的余量也改成按 `limit - need` 计算。
+- **P2：解析失败时最坏 O(n²) 同步阻塞宿主主线程**。候选起点先用 `indexOf` 预筛（200 字符内必须出现 `"findings"` / `"verdict"`），尝试上限从 5000 降到 400。
+- **P2：`onAgentStatus` 不认 `reviewerIds`**，宿主对 maintenance 类激活不发 `subagent/start` 时会给审查员新建一个空闸门。补一行 `if (reviewerIds.has(id)) return;`。
+- **P2：派遣前失败（无可用模型 / 找不到 agent）不计入 `failStreak`**，每次空闲原样重试并重复报错。现在接上已有退避，连续 3 次后提示手动处理（并发限制除外）。
+- **P2：状态机与接管路径没有测试**。`test/parse.test.mjs` 增加 `keepOnHydrate` 与 `mergeVerdict` 两组用例（11/11）。
+- **P2：`attemptedRound` 只写不读**。现在随状态落盘，并在 `/api/review-gate/state` 的闸门投影里输出。
+
+### 0.1.20
 
 第 12 轮复审（只读，P0 0 / P1 0 / P2 4，全部为上一轮修复的残留）之后的收尾：
 
