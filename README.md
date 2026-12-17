@@ -24,7 +24,7 @@ dsh-review-gate/                 ← 仓库根（同时就是插件包根）
     └── MESSAGE-FORMAT.md        # 回传消息与 JSON 契约的完整样例
 ```
 
-仓库里**不含**运行时产物：`review-gate.journal.jsonl`（流水账，装好后生成在 profile 的包目录下）和 `dsh-review-gate-*.tgz`（`npm pack` 产物，走 Releases 下载）。
+仓库里**不含**运行时产物：`journal.jsonl`（流水账，装好后生成在 `%USERPROFILE%\.dsh\review-gate\`）和 `dsh-review-gate-*.tgz`（`npm pack` 产物，走 Releases 下载）。
 
 ## 2. 安装
 
@@ -117,7 +117,7 @@ plugin_manager install_bundle  target="<解压目录>\dsh-review-gate-<版本>.t
 
 不是"调一次模型"，是三条宿主事件串起来的判定。**前置门禁**：① 全局 `enabled` 开着；② 该会话已在头部浮层打开「本会话开启审查」（默认关闭）。两者缺一，下面三步都不会发生。
 
-1. **记录写入**：`tools/post-execute` 观察 `write` / `edit` / `multi_edit` / `apply_patch` / `patch` 等写文件工具，从参数里抠 `file_path` / `path` / `files[]`，把文件记到该会话所属的闸门（`dirty` 集合）。**谁写的都记**——主 agent 自己写的、它派的子 agent 写的，一视同仁；`fromSubagent` 只作为日志字段，默认不参与判定。
+1. **记录写入**：`tools/result` 观察 `write` / `edit` / `multi_edit` / `apply_patch` / `patch` 等写文件工具，从参数里抠 `file_path` / `path` / `files[]` 与补丁文本里的路径，把文件记到该会话所属的闸门（`dirty` 集合）。**谁写的都记**——主 agent 自己写的、它派的子 agent 写的，一视同仁；`fromSubagent` 只作为日志字段，默认不参与判定。
    - 插件自己派的审查员（`reviewerIds` 里登记的会话）写入一律忽略，否则审查员的产物会再触发审查，形成回环。
 2. **等主 agent 这一轮结束**：监听 `agent/status`，只在**根会话**转 `idle` 时决策。子 agent 的空闲事件被忽略（`parents.has(id)` 直接 return），所以不会审到半成品。
 3. **按闸门阶段分派**：
@@ -151,7 +151,7 @@ const activation = await ctx.get('subagents').startActivation({
 
 审查员的最终回复被原样投递（`delivery: 'parent'`）给主 agent，形如：
 
-```
+````
 ## 结论：fail · P0 1 / P1 2 / P2 3
 
 ### P0
@@ -169,9 +169,9 @@ const activation = await ctx.get('subagents').startActivation({
  "findings":[{"id":"P0-1","severity":"P0","file":"user-store.js","line":27,
    "title":"用 eval 解析外部输入","detail":"…","suggestion":"…","status":"open"}]}
 ```
-```
+````
 
-插件从这个末尾 ```json 块读三样东西：`verdict`、`counts`、`findings[]`（`severity` + `status`）。`counts` 由插件**重新计算**（`status !== 'fixed'` 的条目按严重度累加）而不是信任模型自报，避免自评漂移。
+插件从这个末尾的 json 代码块读三样东西：`verdict`、`counts`、`findings[]`（`severity` + `status`）。`counts` 由插件**重新计算**（`status !== 'fixed'` 的条目按严重度累加）而不是信任模型自报，避免自评漂移。
 
 ## 7. 复审闭环与「修改完成」判定
 
@@ -189,7 +189,7 @@ const activation = await ctx.get('subagents').startActivation({
 | 风险 | 处理 |
 | --- | --- |
 | 抢占并发，卡住主 agent 派的活 | 派遣前 `subagents.capacityOf(agent)`，只在 `running < max(1, limit-1)` 时才派（**始终给主 agent 留一个空位**），不够就每 2.5s 退避、最多等 90s，超时就本轮跳过并记账 |
-| 审查员被自己的事件再触发，形成回环 | `reviewerIds` 登记每个自己派出的 `childId`，`subagent/end`、`tools/post-execute`、`agent/status` 三个入口都先过滤 |
+| 审查员被自己的事件再触发，形成回环 | `reviewerIds` 登记每个自己派出的 `childId`，`subagent/end`、`tools/result`、`agent/status` 三个入口都先过滤 |
 | 覆盖别人的结论 | 从不调用 `interrupt` / `selectModel` 操作别人的会话；只往自己的新会话里写；产物是建议文本，不是文件 |
 | 审到半成品 | 只在根会话 `idle` 时派；子 agent 结束只做记账 |
 | 与主 agent 自己的自审重复烧钱 | `enabled` / `autoRecheck` 两个开关；`awaiting-fix` 时若无新写入直接跳过复审 |
@@ -694,7 +694,7 @@ const activation = await ctx.get('subagents').startActivation({
 
 ### 0.1.12
 
-- **修掉「报告明明是好的，却判成 unparsed」**：`extractJsonBlock()` 旧实现取「最后一对 ``` 之间的文本」，而审查报告的 `detail`/`suggestion` 里常内嵌 ```js 片段——那个围栏成了新的「最后一块」起点，切出来是半截 JSON，`JSON.parse` 必失败。现在收集所有候选起点（每个围栏正文起点 + 每个 `{`），**从后往前**逐个括号配平 + 解析 + 形状校验（对象、非数组、含 `findings`/`verdict`），最多试 600 个起点。
+- **修掉「报告明明是好的，却判成 unparsed」**：`extractJsonBlock()` 旧实现取「最后一对三个反引号之间的文本」，而审查报告的 `detail`/`suggestion` 里常内嵌 js 代码围栏片段——那个围栏成了新的「最后一块」起点，切出来是半截 JSON，`JSON.parse` 必失败。现在收集所有候选起点（每个围栏正文起点 + 每个 `{`），**从后往前**逐个括号配平 + 解析 + 形状校验（对象、非数组、含 `findings`/`verdict`），最多试 600 个起点。
 - **解析失败时原文落盘**：`<数据目录>/reports/<reviewId>.txt`（每位审查员一段），错误文案直接给出路径，不用再去翻会话日志。
 - **超时/中止不再被伪装成「没找到 JSON」**：`results` 取回后先检查 `signal.aborted` 并抛出真实原因。
 - **误记到子会话的改动搬回主会话闸门**：`rootSessionOf()` 用宿主的 `subagents.rootOf(agent)` 兜底并回填 `parents`；`onSubagentEnd` 会把错记在子会话上的 `dirty` 搬回根闸门。顺带修掉「主会话 idle 被丢弃」的隐患（只有 `rootId !== sessionId` 才回填）。
@@ -736,7 +736,7 @@ const activation = await ctx.get('subagents').startActivation({
 
 ### 0.1.6
 
-- **结论解析不再"回退"**：只认最后一个 ```json 围栏块，且必须含 `findings` / `verdict`、不能是数组。此前最后一个块有尾逗号时，解析器会往前找到复审提示里回显的旧问题数组，把一份 `fail` 报告判成 `passed`（P1-4）。
+- **结论解析不再"回退"**：只认最后一个 json 围栏块，且必须含 `findings` / `verdict`、不能是数组。此前最后一个块有尾逗号时，解析器会往前找到复审提示里回显的旧问题数组，把一份 `fail` 报告判成 `passed`（P1-4）。
 - **空输出 / 半份报告一律不放行**：审查员没有任何文本、或团队模式里只有部分人给出可解析结论时，判定为 `unparsed`（P1-5）；`textOf()` 也接受字符串形态的 `output`。
 - **失败不消耗改动、不推进轮次**：超时、中止、被截断、报告不可解析时，`dirty` 与上一轮 `findings` / `counts` / `round` 全部保留，主 agent 下次空闲自动重试（P1-6）。
 - **复审要核对上一轮**：报告里没提到的旧问题不再当作已修，补一条 `status:"unverified"` 计入阻断（P2-11）。
@@ -765,7 +765,7 @@ const activation = await ctx.get('subagents').startActivation({
 ### 0.1.2
 
 - **自动选择改成跟随会话模型**：新增 `sessionRouteOf(agent)`（依次试 `agent.model.current()`、`agent.model`、`agent.options`），`resolveRoute()` 的三级优先级为「设置里显式指定 → 本会话当前模型 → 目录首项」。修复了此前自动模式拿到空目录时抛"没有可用的审查模型"的问题，并补了三档诊断日志（模型服务不可用 / 目录 N 个供应商 M 个模型 / 读不到会话模型退回首项）。
-- **闸门不再把"没读到结论"当成"没问题"**：`extractJsonBlock()` 改成三级解析（```json 围栏 → 以 `"findings"`/`"verdict"`/`"reviewId"` 为锚点找裸 JSON → `sliceBalancedObject()` 括号配平切片）。解析不到结论时判定为 `unparsed`/`empty` 并置 `failed`，`lastError` 指路去查原文，**绝不放行**。
+- **闸门不再把"没读到结论"当成"没问题"**：`extractJsonBlock()` 改成三级解析（json 围栏 → 以 `"findings"`/`"verdict"`/`"reviewId"` 为锚点找裸 JSON → `sliceBalancedObject()` 括号配平切片）。解析不到结论时判定为 `unparsed`/`empty` 并置 `failed`，`lastError` 指路去查原文，**绝不放行**。
 - **放行时保留非阻断问题**：`passed` 不再清空 `findings`，P2 之类的建议留在 UI 上；下一批改动开始时才清空。
 - **进度入口挪到会话头部**：从 composer 右侧改为 `conversation.session.header.utilities`（页签行右侧），点开是 portal 浮层。
 
@@ -787,4 +787,4 @@ const activation = await ctx.get('subagents').startActivation({
 
 第二轮回归（0.1.4，主 agent 自己写 `_probe/gate-demo/main-written.js`，未派子 agent）：`05:16:28 idle fromSubagent:false dirty:1` → `第 1 轮派遣` → `05:17:46 awaiting-fix（P0=1 P1=2 P2=3）` → 手工修完并补 7 个用例 → `05:19:54 主 agent 已修改，开始复审` → `05:22:08 passed（P0=0 P1=0 P2=4）`，5 条旧问题逐条给出 `fixed` 与核对依据。
 
-流水账在 `review-gate.journal.jsonl`（安装后位于 profile 的 `node_modules/dsh-review-gate/` 下），同一批记录也能在 `GET /api/review-gate/state` 里看到。
+流水账在 `%USERPROFILE%\.dsh\review-gate\journal.jsonl`（0.1.10 起流水账与状态不再写在插件包目录里，装新版本不会丢），同一批记录也能在 `GET /api/review-gate/state` 里看到。
