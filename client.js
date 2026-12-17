@@ -216,6 +216,8 @@ window.__ModuleLoader__.load({
 			const [state, setState] = React.useState({ data: null, error: '', serial: '', at: 0 });
 			const run = React.useRef(load);
 			run.current = load;
+			// 手动补一次拉取（开关切换后立刻反映到界面，不用等下一个 1.5s）。
+			const kickRef = React.useRef(null);
 			React.useEffect(() => {
 				let alive = true;
 				let timer;
@@ -262,6 +264,11 @@ window.__ModuleLoader__.load({
 						if (alive) timer = setTimeout(loop, ms);
 					});
 				};
+				kickRef.current = () => {
+					if (!alive || busy) return;
+					clearTimeout(timer);
+					loop();
+				};
 				loop();
 				// 切回前台立刻补一次，不用等下一个间隔。
 				const onVisible = () => {
@@ -275,11 +282,15 @@ window.__ModuleLoader__.load({
 				if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
 				return () => {
 					alive = false;
+					kickRef.current = null;
 					clearTimeout(timer);
 					if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
 				};
 			}, [ms]);
-			return state;
+			const refresh = React.useCallback(() => {
+				kickRef.current?.();
+			}, []);
+			return { ...state, refresh };
 		}
 
 		const fmtTime = (ms) => {
@@ -370,6 +381,12 @@ window.__ModuleLoader__.load({
 		function ReportPeek({ record, rootSessionId, t }) {
 			const [state, setState] = React.useState('idle');
 			const [text, setText] = React.useState('');
+			// 组件可能随折叠 / 重载卸载：卸载后请求才返回的话不能再 setState。
+			const alive = React.useRef(true);
+			React.useEffect(() => {
+				alive.current = true;
+				return () => { alive.current = false; };
+			}, []);
 			const chars = Array.isArray(record?.reportChars) ? record.reportChars : [];
 			if (chars.length === 0) return null;
 			const load = async () => {
@@ -379,13 +396,14 @@ window.__ModuleLoader__.load({
 				setState('loading');
 				try {
 					const query = `id=${encodeURIComponent(record?.id ?? '')}&sessionId=${encodeURIComponent(rootSessionId ?? '')}`;
-					const response = await fetch(`/api/review-gate/report?${query}`, { credentials: 'same-origin', cache: 'no-store' });
-					const data = await response.json();
-					if (!response.ok || data?.ok === false) throw new Error(data?.error ?? `HTTP ${response.status}`);
+					// 走统一的 request()：带 10 秒超时，半开连接不会让 <pre> 永远停在「加载中…」。
+					const data = await request(`/api/review-gate/report?${query}`);
+					if (!alive.current) return;
 					const joined = Array.isArray(data?.reports) ? data.reports.join('\n\n────────\n\n') : '';
 					setText(joined || msg(t, 'reportEmpty', '（这一轮没有留下原文）'));
 					setState('done');
 				} catch (error) {
+					if (!alive.current) return;
 					setText(`${msg(t, 'reportFailed', '取原文失败')}：${error?.message ?? error}`);
 					setState('error');
 				}
@@ -481,6 +499,9 @@ window.__ModuleLoader__.load({
 				gate?.holdUntilManual
 					? h('div', { style: { fontSize: 12, color: '#9a5b00' } }, tx('held'))
 					: null,
+				gate?.sessionEnabled === false
+					? h('div', { style: { fontSize: 12, color: '#9a5b00' } }, tx('sessionOffHint'))
+					: null,
 				Array.isArray(gate?.scope) && gate.scope.length > 0
 					? h(
 						'details',
@@ -548,11 +569,14 @@ window.__ModuleLoader__.load({
 			);
 		}
 
-		function GateModal({ sessionId, data, error, notice, running, onClose, onRun, onAbort, t }) {
+		function GateModal({ sessionId, data, error, notice, running, sessionEnabled, sessionBusy, onToggleSession, onClose, onRun, onAbort, t }) {
 			const tx = t ?? ((key) => key);
 			const gates = Array.isArray(data?.gates) ? data.gates : [];
 			// 浮层底部那个「重开闸门」也要二次确认，确认依据是本会话当前的问题计数。
 			const currentCounts = (gates.find((item) => item.rootSessionId === sessionId) ?? gates[0])?.counts;
+			// 「本会话开启审查」：默认关闭，只影响当前会话。开关状态以服务端返回为准，
+			// 本地只做乐观占位由 `disabled` 挡住连点，不自行改写，避免和轮询互相打架。
+			const sessionOn = sessionEnabled === true;
 			const closeRef = React.useRef(null);
 			const boxRef = React.useRef(null);
 			// 关闭回调走 ref：`onClose` 每次渲染都是新闭包，写进依赖会让 effect 每轮重跑，
@@ -653,6 +677,25 @@ window.__ModuleLoader__.load({
 						h('span', { style: { ...muted, flex: 1 } }, `${tx('sessionTag')} ${String(sessionId ?? '').slice(0, 12)}…`),
 						h('button', { ref: closeRef, type: 'button', style: buttonStyle, onClick: onClose }, tx('close')),
 					),
+					h(
+						'label',
+						{ style: { ...row, alignItems: 'flex-start', gap: 8, marginBottom: 10, cursor: 'pointer' } },
+						h('input', {
+							type: 'checkbox',
+							checked: sessionOn,
+							// 正在审查时也允许关掉：关掉会立即收掉这一轮（handleSession 里 abort）。
+							disabled: sessionBusy === true,
+							'aria-label': tx('sessionReview'),
+							onChange: (event) => onToggleSession?.(Boolean(event.target.checked)),
+							style: { marginTop: 2 },
+						}),
+						h(
+							'span',
+							{ style: { display: 'flex', flexDirection: 'column', gap: 2 } },
+							h('strong', { style: { fontSize: 13 } }, tx('sessionReview')),
+							h('span', { style: muted }, tx('sessionReviewHint')),
+						),
+					),
 					// 这些提示是异步插入的，读屏用户不会自己发现（第 23 轮 P2-8）。
 					notice
 						? h('div', { role: 'alert', 'aria-live': 'polite', style: { fontSize: 12, color: '#c0392b', marginBottom: 8 } }, notice)
@@ -696,14 +739,20 @@ window.__ModuleLoader__.load({
 			const sessionId = props?.sessionId ?? props?.session?.id ?? props?.activeSessionId ?? undefined;
 			const [open, setOpen] = React.useState(false);
 			const [busy, setBusy] = React.useState(false);
+			const [sessionBusy, setSessionBusy] = React.useState(false);
 			const [notice, setNotice] = React.useState('');
 			// 折叠状态下 1.5 秒一次全量轮询太浪费（响应里有待审清单和历史轮次），
 			// 展开时才是「实时刷新」的必要代价。
-			const { data, error } = usePoll(
+			const { data, error, refresh } = usePoll(
 				() => request(`/api/review-gate/state${sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ''}`),
 				open ? 1500 : 6000,
 			);
 			const gate = Array.isArray(data?.gates) ? data.gates[0] : undefined;
+			// 开关的目标会话：头部槽位给了 sessionId 就用它，否则退回闸门的根会话。
+			const targetSession = sessionId ?? gate?.rootSessionId;
+			// 本会话是否开启审查：优先用服务端专给当前会话的 `session`，其次看闸门上的标记。
+			// 没拿到数据时按关闭显示（与「默认关闭」的语义一致）。
+			const sessionEnabled = data?.session?.enabled === true || gate?.sessionEnabled === true;
 			const phase = gate?.phase ?? 'idle';
 			const info = PHASE[phase] ?? PHASE.idle;
 			const counts = gate?.counts ?? { P0: 0, P1: 0, P2: 0 };
@@ -738,6 +787,22 @@ window.__ModuleLoader__.load({
 					await postJson('/api/review-gate/abort', { sessionId: target });
 				} catch (error2) {
 					setNotice(`${tx('abortFailed')}${tx('sepColon')}${error2?.message ?? String(error2)}`);
+				}
+			};
+			const toggleSession = async (enabled) => {
+				if (!targetSession) {
+					setNotice(tx('noSession'));
+					return;
+				}
+				setSessionBusy(true);
+				setNotice('');
+				try {
+					await postJson('/api/review-gate/session', { sessionId: targetSession, enabled: enabled === true });
+					refresh?.();
+				} catch (error2) {
+					setNotice(`${tx('sessionToggleFailed')}${tx('sepColon')}${error2?.message ?? String(error2)}`);
+				} finally {
+					setSessionBusy(false);
 				}
 			};
 
@@ -779,11 +844,16 @@ window.__ModuleLoader__.load({
 				),
 				open
 					? h(GateModal, {
-						sessionId: sessionId ?? gate?.rootSessionId,
+						sessionId: targetSession,
 						data,
 						error,
 						notice,
 						running: busy,
+						sessionEnabled,
+						sessionBusy,
+						onToggleSession: (enabled) => {
+							void toggleSession(enabled);
+						},
 						onClose: () => setOpen(false),
 						onRun: (target, reset) => {
 							void run(target, reset);
@@ -1445,6 +1515,10 @@ window.__ModuleLoader__.load({
 			'staleData': "刷新失败，下面是上一次成功读取的结果",
 			'gateTotalMore': "还有会话的闸门未显示（只显示最近若干个）",
 			'retry': "重试",
+			'sessionReview': '本会话开启审查',
+			'sessionReviewHint': '默认关闭，新会话不会自动审查。开启后，本会话在交付前（回合结束且有未审改动）自动派独立审查员；关闭后不再自动审查，已审查的问题与历史记录保留。',
+			'sessionToggleFailed': '切换“本会话开启审查”失败',
+			'sessionOffHint': '本会话未开启审查：在会话右上角的「交付前审查」面板里勾选「本会话开启审查」后才会自动审查，手动「立即审查」也需要先开启。',
 		};
 
 		const en = {
@@ -1598,6 +1672,10 @@ window.__ModuleLoader__.load({
 			staleData: 'Refresh failed — showing the last successful result',
 			moreFindings: 'More findings not shown (counts above cover all)',
 			gateTotalMore: 'More session gates not shown (latest ones only)',
+			sessionReview: 'Enable review for this session',
+			sessionReviewHint: 'Off by default: new sessions are not reviewed automatically. When on, this session gets an independent review before delivery (turn ended with unreviewed changes). Turning it off stops automatic review; existing findings and history stay.',
+			sessionToggleFailed: 'Failed to switch session review',
+			sessionOffHint: 'Review is off for this session: tick "Enable review for this session" in the Pre-delivery review panel at the top right of the session. Automatic review and Review now both require it.',
 		};
 
 		return {

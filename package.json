@@ -1,6 +1,6 @@
 {
   "name": "dsh-review-gate",
-  "version": "0.1.40",
+  "version": "0.1.42",
   "description": "交付前独立审查闸门：用设置里选定的模型另派独立 agent 做 P0/P1/P2 分级代码审查，回传主 agent，改完自动复审，进度可见。",
   "type": "module",
   "icon": "icon.svg",

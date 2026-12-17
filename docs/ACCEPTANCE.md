@@ -93,3 +93,18 @@
 | 浮层键盘可达 | `client.js` `GateModal`：`role:"dialog"` / `aria-modal` / `aria-label` / `ref` 聚焦关闭按钮 / `window.addEventListener('keydown', …, true)` 处理 Esc | Tab 进浮层后按 Esc 关闭 |
 | 轮询不重叠 | `client.js` `usePoll` 的 `busy` ref | 宿主慢响应时，Network 面板里 `/api/review-gate/state` 不出现并发堆积 |
 | 同一文件多写法去重 | `pathKey()` / `addDirty()` / `dropDirty()` | 子 agent 用绝对路径写 `app/index.js`、主 agent 用 `apply_patch` 的相对路径再改，待审计数仍为 1 |
+
+## 0.1.41：会话审查控制（「本会话开启审查」）
+
+需求：会话右上角插件面板里新增「本会话开启审查」，**默认关闭**（所有新会话默认不审），只有打开才在交付前审查；已开启并审过的会话再关掉，后续不再审，除非重新打开。
+
+| 行为 | 代码位置 | 可验证方式 |
+| --- | --- | --- |
+| 新会话默认关闭 | `index.js` 的 `sessionReview = new Map()`（缺省不在表里）→ `onAgentStatus()` 的 `if (!sessionReview.has(id)) return;`、`maybeDispatch()` 的 `if (!sessionReview.has(gate.rootSessionId)) return;` | 开一个新会话写一个代码文件 → 回合结束，日志只有 `idle`，不派遣；卡片显示「本会话未开启审查」 |
+| 浮层里打开 / 关闭 | `client.js` `GateModal` 顶部 checkbox → `GateEntry.toggleSession` → `POST /api/review-gate/session` → `index.js` `handleSession` | 点头部胶囊 → 勾选「本会话开启审查」→ 立刻刷新，卡片状态变为待审；`state.json` 的 `sessions` 出现该会话 id |
+| 关闭后不再审、正在跑的轮次被中止 | `handleSession` 的 disabled 分支：`pending` → `pendingAbort.add(root)`，`inflight` → `entry.controller.abort(new Error('用户关闭了本会话审查'))`，清 `recheckTimer`；`onAgentStatus` / `maybeDispatch` / `handleRun` 的门禁 | 开启后审一轮 → 取消勾选 → 再写代码，回合结束不再派遣；日志「已关闭本会话审查：后续不再自动审查，历史结果与待审清单保留」 |
+| 关闭保留历史、重新开启续跑 | 关闭只动会话开关，不清 `gate.dirty` / `findings` / `records`；开启时清 `holdUntilManual` / `failStreak` 并在条件满足时立刻 `maybeDispatch` | 关掉再打开 → 卡片恢复同一轮的问题与待审清单，自动派遣继续 |
+| 会话开关与闸门解耦 | `sessionReview` 独立于 `gates`，落盘 `state.json.sessions`；重载后 `hydrateState` 回填 | 重启 DSH → `sessions` 仍在，之前开启过的会话继续开、没开过的仍关 |
+| 全局 `enabled` 仍是最外层门禁 | `onAgentStatus` 先检查 `prefs.enabled` 再检查 `sessionReview`；`handleRun` 在会话未开启时返回 409 并在浮层 `notice` 显示中文原因 | 全局关 → 即使会话开着也不审；会话关 → 点「立即审查」得到 409 提示 |
+| 手动触发的门禁 | `handleRun`：`if (!sessionReview.has(rootSessionId)) return Response.json({ ok:false, error:'本会话尚未开启审查…' }, { status:409 })` | 新会话直接点「立即审查」→ 提示先打开「本会话开启审查」 |
+| 浮层与设置页的可见性 | `stateFor` 返回顶层 `session` 与每个 gate 的 `sessionEnabled`；`client.js` `GateCard` 显示 `sessionOffHint` | 关闭会话审查后，设置页对应卡片出现「本会话未开启审查」提示 |

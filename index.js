@@ -149,6 +149,7 @@ const STATE_PATH = '/api/review-gate/state';
 const RUN_PATH = '/api/review-gate/run';
 const REPORT_PATH = '/api/review-gate/report';
 const ABORT_PATH = '/api/review-gate/abort';
+const SESSION_PATH = '/api/review-gate/session';
 
 /** 独立上下文 provider：`dsh-subagent-spawn-in-process` 的默认注册名。 */
 const SPAWN_PROVIDER = 'spawn';
@@ -311,8 +312,6 @@ const clampInt = (value, min, max, fallback) => {
 
 const boolOf = (value, fallback) => (typeof value === 'boolean' ? value : fallback);
 
-const strOf = (value, fallback) => (typeof value === 'string' ? value : fallback);
-
 /** 归一化阻断等级集合。 */
 function parseBlockOn(text, fallback = ['P0', 'P1']) {
 	// 「字段缺失」和「用户把三个等级全取消」是两件事，必须先分开：
@@ -464,11 +463,16 @@ function looksLikeReport(parsed) {
  * 「审查员拒答」全被指向提示词，排障方向是错的。这里按 stopReason 分支，
  * 只有真的正常结束却没吐 JSON 时才提 {{reportContract}}。
  */
-function roundErrorText({ verdict, stopReason, reportChars, reportFile, held }) {
+function roundErrorText({ verdict, stopReason, reportChars, reportFile, held, sessionOff }) {
 	const chars = Array.isArray(reportChars) ? reportChars.join('/') : String(reportChars ?? 0);
 	const saved = reportFile ? `；原文已存到 ${reportFile}` : '';
 	// 中止有两种：用户点了「中止」（之后不再自动派），或超时。两者「接下来会怎样」不同，
 	// 文案必须分开，否则界面说的和闸门做的相反。
+	// 第三种：用户在面板里把「本会话开启审查」关掉了，正在跑的这一轮被收掉 ——
+	// 这时说「点立即审查才会继续」是错的（手动触发会 409），要说重新开启开关才会继续。
+	if (sessionOff && (stopReason === 'timeout' || stopReason === 'aborted')) {
+		return `审查员在给出结论前被结束（${stopReason}），本轮报告不完整${saved}。本会话审查已关闭，这批改动保留；重新开启「本会话开启审查」后会继续。`;
+	}
 	if (stopReason === 'timeout') {
 		return held
 			? `本轮审查超时（timeout），报告不完整${saved}。这批改动保留，点「立即审查」才会继续。`
@@ -1109,6 +1113,11 @@ function createEngine(ctx) {
 		while (recentReviewerIds.length > 64) recentReviewerIds.shift();
 	};
 	const inflight = new Map();
+	// 每个会话的「本会话开启审查」开关：只有 id 在表里才算开启（缺省 = 关闭）。
+	// 单独放在闸门外：闸门会因 MAX_GATES 被淘汰，而用户对某个会话的开关意图不该跟着丢。
+	const sessionReview = new Map();
+	// 根会话当前是否在跑：用来避免「用户打开开关时恰好有一轮正在生成」时抢先派审查。
+	const runningSessions = new Set();
 	const log = [];
 	/** 每个工具名只提示一次「写文件但抠不到路径」，避免刷屏。 */
 	const warnedTools = new Set();
@@ -1370,8 +1379,14 @@ function createEngine(ctx) {
 			findings: (record.findings ?? []).slice(0, 60).map(slimFinding),
 			team: record.team === true,
 			// 报告全文不落盘：需要原文时按 reviewId 去 `reports/<id>.txt` 取。
+			// 内存里没有原文（重载之后）时必须保留上次落盘的长度，否则这里会算出 []：
+			// 之后任意一次 persist() 都会把 reportChars 覆盖成空，历史轮次的「查看原文」入口消失。
 			reports: [],
-			reportChars: Array.isArray(record.reports) ? record.reports.map((text) => String(text ?? '').length) : [],
+			reportChars: Array.isArray(record.reports) && record.reports.length > 0
+				? record.reports.map((text) => String(text ?? '').length)
+				: (Array.isArray(record.reportChars) ? record.reportChars : []),
+			durationMs: record.durationMs,
+			files: Array.isArray(record.files) ? record.files : [],
 		})),
 	});
 
@@ -1381,7 +1396,7 @@ function createEngine(ctx) {
 		try {
 			mkdirSync(DATA_DIR, { recursive: true });
 			const rows = [...gates.values()].map(serializeGate);
-			writeFileSync(STATE_FILE, JSON.stringify({ version: 1, at: now(), gates: rows }), 'utf8');
+			writeFileSync(STATE_FILE, JSON.stringify({ version: 1, at: now(), gates: rows, sessions: [...sessionReview.keys()] }), 'utf8');
 		} catch {
 			// 落盘失败不影响审查本身：最坏情况是重载后丢一次待审清单。
 		}
@@ -1461,6 +1476,13 @@ function createEngine(ctx) {
 				gate.lastError = `重载时剔除了 ${listed.length - alive.length} 个已不存在的待审文件`;
 			}
 			gates.set(gate.rootSessionId, gate);
+		}
+		// 「本会话开启审查」的开关也要跨重载保留：旧状态文件没有 sessions 字段，
+		// 读出来就是空表 = 全部默认关闭（与「新会话默认关闭」一致）。
+		if (Array.isArray(data.sessions)) {
+			for (const id of data.sessions) {
+				if (typeof id === 'string' && id.length > 0) sessionReview.set(id, true);
+			}
 		}
 		journal('hydrate', { gates: gates.size, dirty: [...gates.values()].reduce((sum, gate) => sum + gate.dirty.size, 0) });
 	};
@@ -1711,7 +1733,12 @@ function createEngine(ctx) {
 			if (record.stopReason !== 'aborted') gate.failStreak = (gate.failStreak ?? 0) + 1;
 			gate.attemptedRound = record.round;
 			touch(gate);
-			pushLog(`第 ${record.round} 轮失败：${record.error ?? record.stopReason}（该批改动保留，下次空闲自动重试；连续失败 ${gate.failStreak} 次）`);
+			// 本会话审查被关掉时不能说「下次空闲自动重试」：那要等用户重新打开开关。
+			pushLog(
+				sessionReview.has(gate.rootSessionId)
+					? `第 ${record.round} 轮失败：${record.error ?? record.stopReason}（该批改动保留，下次空闲自动重试；连续失败 ${gate.failStreak} 次）`
+					: `第 ${record.round} 轮失败：${record.error ?? record.stopReason}（该批改动保留；本会话审查已关闭，重新开启后继续）`,
+			);
 			return;
 		}
 
@@ -2026,6 +2053,7 @@ function createEngine(ctx) {
 					reportChars: reports.map((report) => report.length),
 					reportFile,
 					held: gate.holdUntilManual === true,
+					sessionOff: !sessionReview.has(gate.rootSessionId),
 				}),
 				durationMs: now() - startedAt,
 				reports,
@@ -2069,7 +2097,9 @@ function createEngine(ctx) {
 				gate.phase = phaseBefore;
 				gate.lastError = undefined;
 				touch(gate);
-				pushLog('审查在准备阶段被用户中止，待审改动保留（需要时手动「立即审查」）');
+				pushLog(sessionReview.has(gate.rootSessionId)
+					? '审查在准备阶段被用户中止，待审改动保留（需要时手动「立即审查」）'
+					: '本会话审查已关闭，本轮在准备阶段取消，待审改动保留');
 				return;
 			}
 			// 我们自己 abort（用户点中止 / 20 分钟超时）时，reason 里带着真实原因；
@@ -2090,7 +2120,13 @@ function createEngine(ctx) {
 				stopReason: failedReason,
 				error: failedReason === 'error'
 					? message
-					: roundErrorText({ verdict: 'unknown', stopReason: failedReason, reportChars: [], held: gate.holdUntilManual === true }),
+					: roundErrorText({
+						verdict: 'unknown',
+						stopReason: failedReason,
+						reportChars: [],
+						held: gate.holdUntilManual === true,
+						sessionOff: !sessionReview.has(gate.rootSessionId),
+					}),
 				durationMs: now() - startedAt,
 				reports: [],
 				at: startedAt,
@@ -2150,7 +2186,9 @@ function createEngine(ctx) {
 			// 判据用 `runReview` 抛错时挂上的 `reviewDispatched`（真实情况是「有没有派出
 			// 审查员」），不能问 `inflight.has(id)` —— 它的 finally 先删，恒为 false。
 			if (classifyAbort(error?.reviewDispatched === true, error?.message ?? String(error)) === 'preparing') {
-				pushLog('审查在准备阶段被用户中止，待审改动保留（需要时手动「立即审查」）');
+				pushLog(sessionReview.has(id)
+					? '审查在准备阶段被用户中止，待审改动保留（需要时手动「立即审查」）'
+					: '本会话审查已关闭，本轮在准备阶段取消，待审改动保留');
 				return;
 			}
 			throw error;
@@ -2162,6 +2200,8 @@ function createEngine(ctx) {
 
 	const maybeDispatch = (gate, options = {}) => {
 		if (inflight.has(gate.rootSessionId)) return;
+		// 开关默认关闭：本会话没开启审查就不派（兜住 recheckTimer 之类的旁路调用）。
+		if (!sessionReview.has(gate.rootSessionId)) return;
 		const prefs = readPrefs(ctx);
 		if (!prefs.enabled && !options.force) return;
 		if (gate.dirty.size === 0 && gate.findings.length === 0 && !options.force) return;
@@ -2304,6 +2344,13 @@ function createEngine(ctx) {
 		if (reviewerIds.has(id)) return;
 		// 收尾后（已在 finally 里摘掉）迟到的 idle 同样不能建闸门。
 		if (recentReviewerIds.includes(id)) return;
+		// 记录根会话是否正在跑：打开「本会话开启审查」时用它判断能不能立刻派审查
+		// （正在生成中的回合不能抢跑，等 idle 再说）。只记根会话，审查员/子 agent 在上面已排除。
+		if (status === 'running') {
+			runningSessions.add(id);
+			return;
+		}
+		if (status === 'idle') runningSessions.delete(id);
 		if (status !== 'idle') return;
 		// 没有闸门 = 这个会话本轮一个文件都没写、也没手动点过审查，没有任何状态可推进。
 		// 旧实现无条件 `gateOf(id)`，每个空闲会话都会留下一个空闸门（上限 40 个），
@@ -2313,6 +2360,8 @@ function createEngine(ctx) {
 		if (inflight.has(id)) return;
 		const prefs = readPrefs(ctx);
 		if (!prefs.enabled) return;
+		// 本会话没有打开「本会话开启审查」：不自动派任何审查（开关默认关闭）。
+		if (!sessionReview.has(id)) return;
 		// 空闲事件很频繁，而 journal 是同步磁盘写（还在宿主主线程上）。
 		// 闸门没事可做时不留痕，免得每次轮询都付一次 mkdir + stat + append。
 		if (gate.dirty.size > 0 || gate.findings.length > 0 || gate.phase === 'awaiting-fix') {
@@ -2405,11 +2454,15 @@ function createEngine(ctx) {
 		// 每次空闲都会刷新 updatedAt，纯时间倒序会让「刚 idle 的空闸门」把有待审文件的闸门挤出前 20。
 		const all = [...gates.values()].sort((a, b) => rank(b) - rank(a) || b.updatedAt - a.updatedAt);
 		const scoped = sessionId ? all.filter((gate) => gate.rootSessionId === sessionId || gate.rootSessionId === rootSessionOf(sessionId)) : all;
+		const rootId = sessionId ? (rootSessionOf(sessionId) ?? sessionId) : undefined;
 		const prefs = readPrefs(ctx);
 		return {
 			ok: true,
 			serverTime: now(),
 			ns: settingsNamespace(ctx),
+			// 当前会话的「本会话开启审查」开关（缺省 false）。没写过一个文件、还没有闸门的
+			// 会话也有这一项：面板要能在第一轮之前就把开关打开。
+			session: rootId ? { sessionId: String(sessionId), rootSessionId: rootId, enabled: sessionReview.has(rootId) } : undefined,
 			prefs: {
 				enabled: prefs.enabled,
 				team: prefs.team,
@@ -2430,6 +2483,7 @@ function createEngine(ctx) {
 			gateTotal: scoped.length,
 			gates: scoped.slice(0, 20).map((gate) => ({
 				rootSessionId: gate.rootSessionId,
+				sessionEnabled: sessionReview.has(gate.rootSessionId),
 				phase: gate.phase,
 				round: gate.round,
 				attemptedRound: gate.attemptedRound ?? 0,
@@ -2624,13 +2678,103 @@ function createEngine(ctx) {
 		});
 	};
 
+	/**
+	 * 切换某个会话的「本会话开启审查」开关（默认关闭）。
+	 *
+	 * - 打开：清掉「中止后暂停」与连续失败计数（重新打开就是用户明确要审）；
+	 *   若主 agent 此刻空闲、全局开关打开且还有没审过的改动，立刻派一轮。
+	 * - 关闭：后续不再自动审查，历史结果与待审清单保留；正在跑（或还在预备期）的
+	 *   这一轮立即收掉，不能再把这一轮的报告投回来。
+	 */
+	const handleSession = async (request) => {
+		const parsed = await readJsonSafe(request);
+		if (parsed.error) return Response.json({ ok: false, error: parsed.error }, { status: 403 });
+		const body = parsed.body;
+		const sessionId = String(body?.sessionId ?? '');
+		if (!sessionId) return Response.json({ ok: false, error: '缺少 sessionId。' }, { status: 400 });
+		const enabled = body?.enabled === true;
+		const rootSessionId = rootSessionOf(sessionId);
+		const gate = gates.get(rootSessionId);
+		if (enabled) {
+			sessionReview.set(rootSessionId, true);
+			if (gate) {
+				gate.holdUntilManual = false;
+				gate.failStreak = 0;
+				gate.failStreakNotified = false;
+				touch(gate);
+			}
+			persist();
+			pushLog('已开启本会话审查：本会话交付前将自动审查');
+			const prefs = readPrefs(ctx);
+			// 开关关闭期间 onAgentStatus 直接 return，awaiting-fix 分支里的磁盘比对（shell / 外部工具
+			// 改写）从未跑过；重新打开时 dirty 可能为空，这里补一次，否则这批改修改永远等不到复审。
+			if (gate && gate.dirty.size === 0 && gate.scopeStat && gate.scopeStat.size > 0) {
+				const touched = changedSinceScope(gate);
+				const kept = prefs.reviewScope === 'all' ? touched : touched.filter((file) => isCodeFile(file));
+				for (const file of kept) addDirty(gate, file);
+				if (kept.length > 0) {
+					touch(gate);
+					pushLog(`检测到 ${kept.length} 个文件在磁盘上被改动（shell / 外部工具），继续复审`);
+				}
+			}
+			// 会话是否正在生成：优先问宿主活着的 Agent（插件中途重载后 runningSessions 可能是空的），
+			// 拿不到再退回事件维护的集合。正在生成就不抢跑，等这一轮结束的 idle 再派。
+			const liveAgent = resolveAgent(service('agents'), rootSessionId);
+			const busyNow = runningSessions.has(rootSessionId) || liveAgent?.status === 'running';
+			if (
+				gate
+				&& gate.dirty.size > 0
+				&& gate.phase !== 'blocked'
+				&& !busyNow
+				&& !inflight.has(rootSessionId)
+				&& !pending.has(rootSessionId)
+				&& prefs.enabled
+				&& (prefs.triggerScope !== 'subagent' || gate.fromSubagent)
+			) {
+				maybeDispatch(gate);
+			}
+		} else {
+			sessionReview.delete(rootSessionId);
+			if (gate) {
+				if (gate.recheckTimer !== undefined) {
+					clearTimeout(gate.recheckTimer);
+					gate.recheckTimer = undefined;
+				}
+				touch(gate);
+			}
+			if (pending.has(rootSessionId)) pendingAbort.add(rootSessionId);
+			const entry = inflight.get(rootSessionId);
+			if (entry) {
+				try {
+					entry.controller.abort(new Error('用户关闭了本会话审查'));
+				} catch {
+					// ignore
+				}
+			}
+			persist();
+			pushLog('已关闭本会话审查：后续不再自动审查，历史结果与待审清单保留');
+		}
+		const current = gates.get(rootSessionId);
+		return Response.json({
+			ok: true,
+			rootSessionId,
+			sessionEnabled: enabled,
+			gate: current ? { rootSessionId: current.rootSessionId, phase: current.phase, dirtyFiles: [...current.dirty].slice(0, 80) } : null,
+		});
+	};
+
 	const handleRun = async (request) => {
 		const parsed = await readJsonSafe(request);
 		if (parsed.error) return Response.json({ ok: false, error: parsed.error }, { status: 403 });
 		const body = parsed.body;
 		const sessionId = String(body?.sessionId ?? '');
 		if (!sessionId) return Response.json({ ok: false, error: '缺少 sessionId。' }, { status: 400 });
-		const gate = gateOf(rootSessionOf(sessionId));
+		const rootSessionId = rootSessionOf(sessionId);
+		// 开关默认关闭：本会话没开启审查时，手动触发也不派（先打开开关再点）。
+		if (!sessionReview.has(rootSessionId)) {
+			return Response.json({ ok: false, error: '本会话尚未开启审查：请先在会话右上角的「交付前审查」面板里打开「本会话开启审查」。' }, { status: 409 });
+		}
+		const gate = gateOf(rootSessionId);
 		if (inflight.has(gate.rootSessionId)) {
 			return Response.json({ ok: false, error: '本轮审查还在进行，等它结束。' }, { status: 409 });
 		}
@@ -2646,7 +2790,10 @@ function createEngine(ctx) {
 			gate.findings = [];
 			gate.counts = { P0: 0, P1: 0, P2: 0 };
 			gate.round = 0;
+			gate.attemptedRound = 0;
 			gate.phase = 'idle';
+			gate.lastError = undefined;
+			gate.partial = false;
 			gate.blockedNotified = false;
 			gate.failStreakNotified = false;
 		}
@@ -2667,9 +2814,14 @@ function createEngine(ctx) {
 		const all = sessionId
 			? [...gates.values()].filter((gate) => gate.rootSessionId === rootSessionOf(sessionId))
 			: [...gates.values()];
+		let found = null;
 		for (const gate of all) {
 			const record = gate.records.find((row) => row.id === reviewId);
-			if (record) return Response.json({ ok: true, id: reviewId, round: record.round, reports: record.reports ?? [] });
+			if (!record) continue;
+			found = record;
+			if (Array.isArray(record.reports) && record.reports.length > 0) {
+				return Response.json({ ok: true, id: reviewId, round: record.round, reports: record.reports });
+			}
 		}
 		// 插件重载后 `record.reports` 已被清空（状态文件只留字符数），但解析失败时
 		// `saveReport()` 早把全文写到了 `reports/<id>.txt`。旧实现只查内存，于是
@@ -2678,7 +2830,7 @@ function createEngine(ctx) {
 		try {
 			const file = join(DATA_DIR, 'reports', `${String(reviewId).replace(/[^\w.-]+/gu, '_')}.txt`);
 			const text = readFileSync(file, 'utf8');
-			return Response.json({ ok: true, id: reviewId, round: null, reports: [text] });
+			return Response.json({ ok: true, id: reviewId, round: found?.round ?? null, reports: [text] });
 		} catch {
 			return Response.json({ ok: false, error: '找不到这一轮报告。' }, { status: 404 });
 		}
@@ -2751,6 +2903,7 @@ function createEngine(ctx) {
 			return Response.json(stateFor(sessionId ?? undefined));
 		},
 		handleRun,
+		handleSession,
 		handleAbort,
 		handleReport,
 		handleEfforts,
@@ -2845,6 +2998,17 @@ export function apply(ctx) {
 				fetch: (request) => engine.handleAbort(request),
 			}),
 		'dsh-review-gate: abort route',
+	);
+
+	ctx.effect(
+		() =>
+			ctx.connection.fetch.register({
+				path: SESSION_PATH,
+				methods: ['POST'],
+				requestBody: 'buffered',
+				fetch: (request) => engine.handleSession(request),
+			}),
+		'dsh-review-gate: per-session switch route',
 	);
 
 	ctx.effect(

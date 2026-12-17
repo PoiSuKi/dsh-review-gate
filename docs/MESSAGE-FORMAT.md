@@ -69,9 +69,11 @@
   "prefs": { "enabled": true, "team": false, "provider": "", "model": "", "reasoningEffort": "",
              "blockOn": ["P0","P1"], "maxRounds": 3, "autoRecheck": true, "promptChars": 1604 },
   "inflight": [],
+  "session": { "sessionId": "…", "rootSessionId": "…", "enabled": false },
   "log": [ { "at": 1765000000000, "text": "子 agent 写入 1 个文件" } ],
   "gates": [{
     "rootSessionId": "…", "phase": "awaiting-fix", "round": 1, "maxRounds": 3,
+    "sessionEnabled": false,
     "blockOn": ["P0","P1"], "counts": { "P0": 1, "P1": 2, "P2": 3 },
     "dirtyFiles": ["_probe/review-smoke/user-store.js"],
     "scope": ["user-store.js", "README.txt"],
@@ -94,8 +96,9 @@
 
 操作接口：
 
-- `POST /api/review-gate/run` `{ sessionId, reset?: boolean }` → 立即派遣（`inflight` 时 409）
+- `POST /api/review-gate/run` `{ sessionId, reset?: boolean }` → 立即派遣（`inflight` 时 409；该会话未开启「本会话开启审查」时也返回 409）
 - `POST /api/review-gate/abort` `{ sessionId }` → 中止在跑的审查
+- `POST /api/review-gate/session` `{ sessionId, enabled }` → 打开/关闭「本会话开启审查」（per-session，默认关闭，落盘到 `state.json` 的 `sessions` 数组）
 - `GET /api/review-gate/settings` / `POST` `{ patch }` → 读写设置（与设置页同一份）
 - `GET /api/review-gate/catalog` → `llm.listProviders` + `listModels` 的目录
 - `GET /api/review-gate/efforts?provider=&model=` → 该模型的推理等级

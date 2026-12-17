@@ -303,6 +303,10 @@ test('roundErrorText：中止 / 截断 / 拒答不再甩锅给提示词', () => 
 	assert.match(roundErrorText({ verdict: 'unparsed', stopReason: 'error', reportChars: [120] }), /reportContract/u);
 	assert.match(roundErrorText({ verdict: 'unknown', stopReason: 'error', reportChars: [] }), /没有返回任何内容/u);
 	assert.equal(roundErrorText({ verdict: 'pass', stopReason: 'completed', reportChars: [10] }), undefined);
+	// 关掉「本会话开启审查」后本轮被收掉：不能说「点立即审查才会继续」（手动触发会 409）。
+	const off = roundErrorText({ verdict: 'unknown', stopReason: 'aborted', reportChars: [], sessionOff: true });
+	assert.match(off, /本会话审查已关闭/u);
+	assert.doesNotMatch(off, /立即审查/u);
 });
 
 test('extractPaths：JSON 字符串 / 数组 / 补丁文本都要取到', () => {
