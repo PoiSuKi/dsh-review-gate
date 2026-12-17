@@ -214,7 +214,19 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.43（当前交付版）
+### 0.1.44（当前交付版）
+
+第 30 轮复审（`rg-1-zyjg6`）：fail，P0 0 / P1 1 / P2 4，五条全部修完。
+
+- **P1-1 `request()` 超时不覆盖响应体**：10 秒超时定时器以前在 `fetch` 的 `finally` 里就清了，此时只拿到响应头；宿主返回头之后卡住不吐 body 时 `response.json()` 永久挂起，`usePoll` 的 `busy` 永远为 true、轮询链停摆、面板停在旧数据。现在把 `response.json()` 移进同一层 `try`，`clearTimeout` 放到最外层 `finally`；读 body 期间被 abort 时抛错而不是静默吞成 `{}`。
+- **P2-1 只写非代码文件也建空闸门**：`noteWrite()` 改为先按 `reviewScope` 过滤，`kept.length === 0` 时只记一行「跳过 N 个非代码文件」就返回，不再 `gateOf(root)` 建空卡片、占 `MAX_GATES` 名额。
+- **P2-2 无围栏裸 JSON 长首键 + 裸值**：严格解析循环里对豁免的顶层起点补一次 `tryStartRepaired(start)`（`tryStart(start) ?? …`），`summary` 超过 2000 字符、`detail` 没加引号的报告不再判 unparsed；修补次数仍受 40 次上限约束。
+- **P2-3 报告文件兜底跨会话读**：`handleReport()` 在读 `reports/<id>.txt` 之前要求该 `reviewId` 已在请求会话（或全部闸门，当没传 `sessionId`）的闸门记录里找到，找不到直接 404；重载后记录仍在闸门里（只剩 `reportChars`），所以同会话「查看原文」不受影响。
+- **P2-4 切会话沿用旧轮询结果**：`usePoll(load, ms, key)` 增加重置键，`sessionId` 变化时清空 `data`/`error`/`serial`/`at` 并重跑 effect；`GateEntry` 传入 `sessionId ?? ''`。
+
+验证：`node --check index.js` / `client.js` 通过；`node --test test/parse.test.mjs test/i18n.test.mjs` 33/33（新增「无围栏裸 JSON 长首键前缀 + 裸值也能解析」用例）。
+
+### 0.1.43
 
 第 29 轮复审（`rg-2-b050c`）：pass，P0 0 / P1 0 / P2 2，两条都修完。
 

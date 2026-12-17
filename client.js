@@ -145,11 +145,14 @@ window.__ModuleLoader__.load({
 		 * 统一的 JSON 请求。带 10 秒超时：`fetch` 默认没有超时，一次被静默半关闭的连接会让
 		 * `usePoll` 的 `busy` 永远为 true —— 轮询链不再排程、`onVisible` 也因 busy 直接返回，
 		 * 面板停在旧数据上而且不报错（第 27 轮 P2-9）。
+		 * 超时定时器必须覆盖到响应体读完（第 30 轮 P1-1）：只覆盖到拿到响应头时，
+		 * 宿主返回头之后卡住不吐 body 会让 `response.json()` 永久挂起。
 		 */
 		async function request(path, init) {
 			const controller = new AbortController();
 			const timer = setTimeout(() => controller.abort(), 10000);
 			let response;
+			let data = {};
 			try {
 				response = await fetch(path, {
 					credentials: 'same-origin',
@@ -157,14 +160,14 @@ window.__ModuleLoader__.load({
 					signal: controller.signal,
 					...init,
 				});
+				try {
+					data = await response.json();
+				} catch (parseError) {
+					if (controller.signal.aborted) throw parseError;
+					data = {};
+				}
 			} finally {
 				clearTimeout(timer);
-			}
-			let data = {};
-			try {
-				data = await response.json();
-			} catch {
-				data = {};
 			}
 			if (!response.ok || data?.ok === false) {
 				const error = new Error(data?.error ?? `HTTP ${response.status}`);
@@ -210,15 +213,22 @@ window.__ModuleLoader__.load({
 		 *
 		 * 实际间隔由调用点决定：`GateEntry` 打开时 1500、关闭时 6000，设置页 2000。
 		 */
-		function usePoll(load, ms) {
+		function usePoll(load, ms, key) {
 			// serial：上一次成功拉取内容的指纹（只算 gates/prefs/log，不含每次都变的 serverTime）；
 			// at：指纹首次确认的时间，用来让「刷新于」在数据不变时也能每 15 秒前进一格（第 27 轮 P2-1/P2-2）。
 			const [state, setState] = React.useState({ data: null, error: '', serial: '', at: 0 });
 			const run = React.useRef(load);
 			run.current = load;
+			// 轮询对象变了（比如切了会话）就丢掉旧对象的结果，否则会拿上一个会话的闸门
+			// 渲染成当前会话的（第 30 轮 P2-4）。
+			const lastKey = React.useRef(key);
 			// 手动补一次拉取（开关切换后立刻反映到界面，不用等下一个 1.5s）。
 			const kickRef = React.useRef(null);
 			React.useEffect(() => {
+				if (lastKey.current !== key) {
+					lastKey.current = key;
+					setState({ data: null, error: '', serial: '', at: 0 });
+				}
 				let alive = true;
 				let timer;
 				// 宿主忙着跑模型时 /state 可能超过轮询间隔才返回；setInterval 会把未完成的
@@ -286,7 +296,7 @@ window.__ModuleLoader__.load({
 					clearTimeout(timer);
 					if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
 				};
-			}, [ms]);
+			}, [ms, key]);
 			const refresh = React.useCallback(() => {
 				kickRef.current?.();
 			}, []);
@@ -746,6 +756,7 @@ window.__ModuleLoader__.load({
 			const { data, error, refresh } = usePoll(
 				() => request(`/api/review-gate/state${sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ''}`),
 				open ? 1500 : 6000,
+				sessionId ?? '',
 			);
 			const gate = Array.isArray(data?.gates) ? data.gates[0] : undefined;
 			// 开关的目标会话：头部槽位给了 sessionId 就用它，否则退回闸门的根会话。

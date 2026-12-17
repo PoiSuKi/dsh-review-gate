@@ -219,6 +219,15 @@ test('extractJsonBlock 认裸 JSON，拒数组与半截对象', () => {
 	assert.equal(extractJsonBlock('看起来没问题。'), undefined);
 });
 
+test('extractJsonBlock：无围栏裸 JSON 长首键前缀 + 裸值也能解析', () => {
+	// 首键 summary 超过 2000 字符，keyNear 预筛会跳过修补路径；但顶层起点本身被豁免，
+	// 必须在那里也补一次修补尝试（第 30 轮 P2-2）。
+	const bare = `{"summary":"${'x'.repeat(2500)}","verdict":"fail","findings":[{"id":"P1-1","severity":"P1","file":"a.js","line":1,"title":"t","detail":裸值内容,"status":"open"}]}`;
+	const parsed = extractJsonBlock(`报告如下：\n${bare}`);
+	assert.equal(parsed?.verdict, 'fail');
+	assert.equal(parsed?.findings?.[0]?.detail, '裸值内容');
+});
+
 test('extractJsonBlock 能修好「值没加引号」的报告', () => {
 	// 真机样本（0.1.26 那轮的 reports/rg-1-ghtje.txt）长这样：detail 的值没加引号，
 	// 直接以 `for (const row of …` 开头，后面接一整句中文。JSON.parse 必然失败，

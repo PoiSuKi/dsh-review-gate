@@ -696,7 +696,10 @@ function extractJsonBlock(text) {
 		// 顶层起点必须试：它们只可能有三五个，窗口是给「几千个嵌套花括号」省时间用的。
 		if (!exempt.has(start) && !keyNear(start)) continue;
 		tried += 1;
-		const parsed = tryStart(start);
+		// 顶层起点（结论对象本身）还要走一次裸值修补：无围栏裸 JSON 里首键长到 2000 字符
+		// 以外时 `keyNear` 预筛会跳过修补路径，只剩这里的严格解析；但报告里的 `detail`
+		// 值没加引号时严格解析必然失败（第 30 轮 P2-2）。豁免起点最多 24 个，修补有界。
+		const parsed = tryStart(start) ?? (exempt.has(start) ? tryStartRepaired(start) : undefined);
 		if (parsed) return parsed;
 	}
 	return undefined;
@@ -1508,16 +1511,22 @@ function createEngine(ctx) {
 	const noteWrite = (sessionId, files) => {
 		if (!sessionId || files.length === 0) return;
 		if (reviewerIds.has(sessionId)) return;
-		const root = rootSessionOf(sessionId);
-		const gate = gateOf(root);
-		// 尽早把工作目录记下来：首轮派遣之前落盘的状态如果 cwd 为空，重载接管时
-		// 相对路径的待审文件就没法核对（见 keepOnHydrate），只能先保留。
-		ensureCwd(gate, sessionId);
 		// 审查范围：默认「只审代码」——写 README / Word / 设计稿这类文件不惊动审查员；
 		// 想连文档一起审就把设置里的 reviewScope 改成 'all'。
 		const scope = readPrefs(ctx).reviewScope;
 		const kept = scope === 'all' ? files : files.filter((file) => isCodeFile(file));
 		const skipped = files.length - kept.length;
+		// 全是非代码文件时不建闸门：建了也只是一张 dirty 为 0 的待命卡片，还要占
+		// MAX_GATES 名额（第 30 轮 P2-1）。先过滤再 gateOf。
+		if (kept.length === 0) {
+			if (skipped > 0) pushLog(`跳过 ${skipped} 个非代码文件（当前是「只审代码」，可在设置里改成「全部」）`);
+			return;
+		}
+		const root = rootSessionOf(sessionId);
+		const gate = gateOf(root);
+		// 尽早把工作目录记下来：首轮派遣之前落盘的状态如果 cwd 为空，重载接管时
+		// 相对路径的待审文件就没法核对（见 keepOnHydrate），只能先保留。
+		ensureCwd(gate, sessionId);
 		let added = 0;
 		for (const file of kept) {
 			if (addDirty(gate, file)) added += 1;
@@ -2829,6 +2838,10 @@ function createEngine(ctx) {
 		// `saveReport()` 早把全文写到了 `reports/<id>.txt`。旧实现只查内存，于是
 		// 界面上那个「查看原文」按钮在重载后既点不开也不报错 —— 用户失去唯一的排障入口
 		// （第 24 轮 P2-3）。这里按同一个清洗规则拼出文件名，读不到才 404。
+		// 文件兜底必须在上面那份闸门集合里找到对应记录：内存里 reports 被清空是重载后
+		// 的正常形态（只剩 reportChars），记录本身仍在闸门里；找不到说明这个 id 不属于
+		// 请求指定的会话，不能拿它去读别处的原文（第 30 轮 P2-3）。
+		if (!found) return Response.json({ ok: false, error: '找不到这一轮报告。' }, { status: 404 });
 		try {
 			const file = join(DATA_DIR, 'reports', `${String(reviewId).replace(/[^\w.-]+/gu, '_')}.txt`);
 			const text = readFileSync(file, 'utf8');
