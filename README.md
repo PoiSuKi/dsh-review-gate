@@ -214,7 +214,14 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.42（当前交付版）
+### 0.1.43（当前交付版）
+
+第 29 轮复审（`rg-2-b050c`）：pass，P0 0 / P1 0 / P2 2，两条都修完。
+
+- **P2-6 成功轮次重载后「查看原文」变 404**：`saveReport()` 以前只在 `verdict === 'unparsed'` 时调用，上一版让成功轮次也保留 `reportChars` 后，重载点击会去读一个从未写过的 `reports/<id>.txt`。现在**每一轮**都落盘原文（成功轮次不再有 404 死链），解析失败的错误日志与 `reportFile` 文案保持不变。
+- **P2-7 浮层「未显示闸门」计数口径**：浮层与设置页统一用 `gateTotalSummary`（`共 {total} 个会话有审查记录，这里显示最近 {shown} 个`），删掉 `gateTotalMore` 这个只在一处使用的模糊写法（zh/en 同步删除，键集仍对称）。
+
+### 0.1.42
 
 第 28 轮复审（`rg-1-xusn9`）：P0 0 / P1 2 / P2 5，全部修完。
 

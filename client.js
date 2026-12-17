@@ -708,7 +708,7 @@ window.__ModuleLoader__.load({
 					// stateFor 只投影最近 20 个闸门，超出的不会出现在这里 —— 不说的话
 					// 用户会以为别的会话没被审（第 22 轮 P2-4）。
 					Number(data?.gateTotal ?? 0) > gates.length
-						? h('div', { style: { ...muted, marginBottom: 8 } }, `${msg(tx, 'gateTotalMore', '还有会话的闸门未显示（只显示最近若干个）')} ${Number(data.gateTotal) - gates.length}/${gates.length}`)
+						? h('div', { style: { ...muted, marginBottom: 8 } }, msg(tx, 'gateTotalSummary', '共 {total} 个会话有审查记录，这里显示最近 {shown} 个').replace('{total}', String(data.gateTotal)).replace('{shown}', String(gates.length)))
 						: null,
 					// 三态分明：还没拿到数据时不要说「没有记录」，出错时也不该再叠一句空态
 					// （第 23 轮 P2-2：错误提示和空态以前并排出现，互相打脸）。
@@ -1513,7 +1513,6 @@ window.__ModuleLoader__.load({
 			promptCharsUnit: '字符。',
 			'moreFindings': "还有未显示的条目（按等级汇总见上方计数）",
 			'staleData': "刷新失败，下面是上一次成功读取的结果",
-			'gateTotalMore': "还有会话的闸门未显示（只显示最近若干个）",
 			'retry': "重试",
 			'sessionReview': '本会话开启审查',
 			'sessionReviewHint': '默认关闭，新会话不会自动审查。开启后，本会话在交付前（回合结束且有未审改动）自动派独立审查员；关闭后不再自动审查，已审查的问题与历史记录保留。',
@@ -1671,7 +1670,6 @@ window.__ModuleLoader__.load({
 			'retry': 'Retry',
 			staleData: 'Refresh failed — showing the last successful result',
 			moreFindings: 'More findings not shown (counts above cover all)',
-			gateTotalMore: 'More session gates not shown (latest ones only)',
 			sessionReview: 'Enable review for this session',
 			sessionReviewHint: 'Off by default: new sessions are not reviewed automatically. When on, this session gets an independent review before delivery (turn ended with unreviewed changes). Turning it off stops automatic review; existing findings and history stay.',
 			sessionToggleFailed: 'Failed to switch session review',

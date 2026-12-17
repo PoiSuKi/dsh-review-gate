@@ -2025,8 +2025,10 @@ function createEngine(ctx) {
 						+ (carriedBlocking ? '（已计入阻断判定）' : '（均属不阻断等级）'),
 				);
 			}
+			// 每一轮都落盘原文（不止解析失败那一轮）：重载后 UI 的「查看原文」走 reports/<id>.txt 兜底，
+			// 只给失败轮次落盘的话，成功轮次在重载后会变成一个必败的 404 入口。
+			reportFile = saveReport(reviewId, reports);
 			if (verdict === 'unparsed') {
-				reportFile = saveReport(reviewId, reports);
 				pushLog(`第 ${round} 轮报告无法解析成结论（原文 ${reports.map((report) => report.length).join('/')} 字符）${reportFile ? `，已存到 ${reportFile}` : ''}，已阻止放行`);
 			}
 
