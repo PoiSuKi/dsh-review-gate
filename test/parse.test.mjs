@@ -651,3 +651,30 @@ test('repairBareValues：第二遍只补试不配平的候选，不重复消耗�
 	assert.ok(block, '整份报告能被提取');
 	assert.equal(block.findings[0].detail, detail);
 });
+
+test('extractJsonBlock：内嵌 js 代码围栏不消耗修补次数，含裸值的长报告仍能解析（第 7 轮 P1-1）', () => {
+	const details = Array.from({ length: 20 }, (_, i) => `第 ${i + 1} 条：见下面的代码\n${FENCE}js\nconst v${i + 1} = load(${i + 1});\n${FENCE}\n结束`);
+	const rows = details.map((detail, i) => `{"id":"P2-${i + 1}","severity":"P2","status":"open","file":"a.js","line":${i + 1},"title":"t${i + 1}","detail":${i === 0 ? detail : JSON.stringify(detail)},"suggestion":"s"}`);
+	const raw = `{"reviewId":"r1","round":1,"verdict":"fail","counts":{"P0":0,"P1":0,"P2":20},"findings":[${rows.join(',')}]}`;
+	const text = `总览\n${FENCE}json\n${raw}\n${FENCE}\n`;
+	assert.ok((text.match(/[\u0060]{3}/gu) ?? []).length > 40, '构造的报告里围栏标记应超过 40 个');
+	const parsed = extractJsonBlock(text);
+	assert.ok(parsed, '应当解析出结论对象');
+	assert.equal(parsed.findings.length, 20);
+	assert.ok(parsed.findings[0].detail.startsWith('第 1 条'), '首条裸值 detail 要以「第 1 条」开头');
+	assert.equal(parsed.findings[0].detail, details[0]);
+	assert.equal(parsed.findings[19].detail, details[19]);
+});
+
+test('roundErrorText：unparsed 的失败文案按原因区分，自相矛盾 / 团队缺份 / 空输出不再都说没解析出 JSON（第 7 轮 P2-6）', () => {
+	const contradictory = roundErrorText({ verdict: 'unparsed', stopReason: 'error', reportChars: [120], reason: 'contradictory' });
+	assert.match(contradictory, /自相矛盾/u);
+	assert.doesNotMatch(contradictory, /没解析出结论 JSON/u);
+	const partial = roundErrorText({ verdict: 'unparsed', stopReason: 'error', reportChars: [120, 0], reason: 'partial' });
+	assert.match(partial, /团队里/u);
+	assert.doesNotMatch(partial, /没解析出结论 JSON/u);
+	const empty = roundErrorText({ verdict: 'unparsed', stopReason: 'error', reportChars: [0], reason: 'empty' });
+	assert.match(empty, /没有返回任何文本/u);
+	const noJson = roundErrorText({ verdict: 'unparsed', stopReason: 'error', reportChars: [120] });
+	assert.match(noJson, /reportContract/u);
+});

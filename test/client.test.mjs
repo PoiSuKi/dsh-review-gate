@@ -50,3 +50,38 @@ test('clampRoundsDraft：输入 0 钳到 1，空串 / 非数字回落 3，与服
 	assert.equal(clampRoundsDraft('2.6'), 2);
 	assert.equal(clampRoundsDraft('4'), 4);
 });
+
+function asyncFunctionSource(name) {
+	const start = source.indexOf(`async function ${name}(`);
+	assert.ok(start >= 0, `client.js 里必须能找到 async function ${name}`);
+	let quote = '';
+	let escaped = false;
+	let depth = 0;
+	let opened = false;
+	for (let index = start; index < source.length; index += 1) {
+		const ch = source[index];
+		if (quote) {
+			if (escaped) escaped = false;
+			else if (ch === '\\') escaped = true;
+			else if (ch === quote) quote = '';
+			continue;
+		}
+		if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
+		if (ch === '{') { depth += 1; opened = true; }
+		else if (ch === '}') { depth -= 1; if (opened && depth === 0) return source.slice(start, index + 1); }
+	}
+	assert.fail(`client.js 里的 ${name} 没有闭合`);
+}
+
+const makeRequest = (fetchImpl) => new Function('fetch', `${asyncFunctionSource('request')}\nreturn request;`)(fetchImpl);
+
+test('request：2xx 但响应体不是 JSON 时报错，不再当成功返回空对象；204 与非 2xx 行为不变（第 7 轮 P2-5）', async () => {
+	const badJson = makeRequest(async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected token <'); } }));
+	await assert.rejects(() => badJson('/api/review-gate/settings'), /响应不是合法 JSON（HTTP 200）/u);
+	const noContent = makeRequest(async () => ({ ok: true, status: 204, json: async () => { throw new SyntaxError('Unexpected end of JSON input'); } }));
+	assert.deepEqual(await noContent('/api/review-gate/abort'), {}, '204 没有响应体，应视为成功');
+	const failed = makeRequest(async () => ({ ok: false, status: 500, json: async () => { throw new SyntaxError('bad'); } }));
+	await assert.rejects(() => failed('/api/review-gate/state'), /HTTP 500/u, '非 2xx 且非 JSON 仍报 HTTP 状态');
+	const good = makeRequest(async () => ({ ok: true, status: 200, json: async () => ({ ok: true, value: 1 }) }));
+	assert.deepEqual(await good('/api/review-gate/state'), { ok: true, value: 1 });
+});

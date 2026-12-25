@@ -164,6 +164,7 @@ window.__ModuleLoader__.load({
 			const timer = setTimeout(() => controller.abort(), 10000);
 			let response;
 			let data = {};
+			let badJson = false;
 			try {
 				response = await fetch(path, {
 					credentials: 'same-origin',
@@ -175,10 +176,20 @@ window.__ModuleLoader__.load({
 					data = await response.json();
 				} catch (parseError) {
 					if (controller.signal.aborted) throw parseError;
+					// 2xx 但响应体不是 JSON（宿主回退 HTML / 代理错误页 / 空体）不能当成功（第 7 轮 P2-5）：
+					// 以前这里把 data 置成 {} 继续走，设置页会渲染出一张 values 全空的表单，
+					// 用户点保存就把空串 prompt 提交上去、被服务端回退成默认提示词，覆盖原本的自定义提示词；
+					// /state 收到 {} 则显示「还没有审查记录」，让人以为数据丢了。
+					badJson = response.ok && response.status !== 204;
 					data = {};
 				}
 			} finally {
 				clearTimeout(timer);
+			}
+			if (badJson) {
+				const error = new Error(`响应不是合法 JSON（HTTP ${response.status}）`);
+				error.payload = data;
+				throw error;
 			}
 			if (!response.ok || data?.ok === false) {
 				const error = new Error(data?.error ?? `HTTP ${response.status}`);

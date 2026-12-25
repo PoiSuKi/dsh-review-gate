@@ -212,3 +212,12 @@
 | 裸值修补第二遍不重试已试过的平衡候选 | `lib/domain/report.js` `repairKeys`：`const tried = new Set()`，第一遍 `tried.add(end)`，第二遍 `if (tried.has(end)) continue;` | `test/parse.test.mjs`「第二遍只补试不配平的候选」：假收尾只试 1 次、总步数 2、detail 逐字保留 |
 | 团队部分报告不可解析时失败记录不带放行标签 | `lib/engine.js` 改判 `unparsed` 的团队部分报告 / 空输出两处 `nonBlockingOnly = false`；`finalizeRound` 失败分支 `record.nonBlockingOnly = false` | `test/engine.test.mjs`「团队部分报告不可解析」：1 份仅 P2 的 fail + 2 份非 JSON → `record.verdict === 'unparsed'`、`nonBlockingOnly === false`、不放行，落盘重载后一致 |
 | 全量回归 | `node --check` 14 个文件；`node --test` 六个测试文件 | `npm run check` 退出码 0；`node --test` **80 / 80** |
+
+## 0.1.48：第 7 轮独立复审（`rg-7-a3bx7`）修复
+
+| 行为 | 代码位置 | 可验证方式 |
+| --- | --- | --- |
+| 内嵌 js 代码围栏不消耗修补次数 | `lib/domain/report.js` `tryStartRepaired`：跳过空白后第一个非空白字符不是 `{` 直接 `return undefined`（在 `canRepair()` / `repairCalls += 1` 之前） | `test/parse.test.mjs`「内嵌 js 代码围栏不消耗修补次数」：20 条 findings、每条 detail 内含一个 js 代码块（全文围栏标记 > 40）、首条 detail 为裸值 → 解析出 20 条、首条 detail 以「第 1 条」开头且逐字相等 |
+| 2xx 非 JSON 不再当成功 | `client.js` `request()`：`badJson = response.ok && response.status !== 204`，解析失败时抛 `响应不是合法 JSON（HTTP n）`；204 与 5xx 行为不变 | `test/client.test.mjs`「request：2xx 但响应体不是 JSON 时报错」：200 非 JSON reject、204 返回 `{}`、500 非 JSON 仍报 `HTTP 500` |
+| unparsed 失败文案按原因区分 | `lib/domain/findings.js` `roundErrorText({ …, reason })` 的 `contradictory` / `partial` / `empty` / 默认分支；`lib/engine.js` `unparsedReason` 在三处改判时赋值并传入 `roundErrorText` | `test/parse.test.mjs`「roundErrorText：unparsed 的失败文案按原因区分」；`test/engine.test.mjs`「单审查员自述 fail 却没有任何未修问题」断言 `record.verdict === "unparsed"`、`record.error` 含「自相矛盾」且不含「没解析出结论 JSON」 |
+| 全量回归 | `node --check` 14 个文件；`node --test` 六个测试文件 | `npm run check` 退出码 0；`node --test` **84 / 84**；本机安装 0.1.48 后副本内同样 84 / 84 |

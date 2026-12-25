@@ -238,7 +238,16 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.47（当前交付版）
+### 0.1.48（当前交付版）
+
+**0.1.48：第 7 轮独立复审（`rg-7-a3bx7`：verdict fail，P0 0 / P1 1 / P2 2；第 6 轮 4 条全部 fixed）**
+
+- **P1-1**：`lib/domain/report.js` `extractJsonBlock` 的 `tryStartRepaired` 在扣修补次数之前没有预筛：20 条 findings 各内嵌一个 js 代码块（全文 42 个围栏标记）时，内嵌代码块与闭合围栏的起点排在 json 结论块之前、各扣一次 `repairCalls`，40 次预算被耗尽后真正的结论块 `canRepair()` 已为 false，含裸值的报告被判 unparsed。现在先跳过空白看第一个非空白字符是不是 `{`，不是就不消耗修补次数（修补只改 detail / suggestion / title 的值，不改切片开头）；严格解析 `tryStart` 不变。
+- **P2-5**：`client.js` `request()` 把 2xx 非 JSON 响应（宿主回退 HTML / 代理错误页 / 空体）当成功返回 `{}`：设置页会渲染出空表单，点保存把空串 prompt 提交、被服务端回退成默认提示词覆盖用户原有的自定义提示词；`/state` 收到 `{}` 则显示「还没有审查记录」。现在 2xx 且非 204 的响应体解析失败直接抛「响应不是合法 JSON（HTTP n）」，204 空体仍算成功，非 2xx 非 JSON 仍报原来的 HTTP 状态。
+- **P2-6**：`lib/domain/findings.js` `roundErrorText` 增加 `reason` 入参：合法 JSON 但 verdict=fail 却没有任何未修问题（`contradictory`）、团队里有审查员没给出可解析结论（`partial`）、没有任何文本（`empty`）各有对应文案，不再一律说「没解析出结论 JSON…确认提示词包含 {{reportContract}}」。`lib/engine.js` 记录 `unparsedReason` 并在成功路径的 `roundErrorText` 调用里传入。
+- 回归：`test/parse.test.mjs` 新增「20 条 findings、首条 detail 裸值、每条内嵌 js 代码块的长报告仍能解析出 20 条且逐字保留」与 `roundErrorText` 三种原因的用例；`test/engine.test.mjs` 新增「单审查员自述 fail 却零未修问题 → unparsed 且文案说明自相矛盾、不含『没解析出结论 JSON』」；`test/client.test.mjs` 新增 `request()` 200 非 JSON 报错、204 空体与 500 非 JSON 行为不变的用例。`node --test` **84 / 84** 通过；`npm run check` 14 个文件通过。
+
+### 0.1.47
 
 **第 6 轮独立复审（`rg-6-5bfxc`：verdict pass，P0 0 / P1 0 / P2 3 新增；上轮 P2-4 / P2-5 / P2-6 均 fixed）**
 

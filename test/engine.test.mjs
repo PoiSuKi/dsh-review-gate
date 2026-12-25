@@ -514,3 +514,23 @@ test('团队部分报告不可解析：整轮记为 unparsed，失败记录不�
 	assert.equal(savedRecord.verdict, 'unparsed');
 	assert.equal(savedRecord.nonBlockingOnly, false);
 });
+
+test('单审查员自述 fail 却没有任何未修问题：记 unparsed，失败文案说明自相矛盾而不是没解析出 JSON（第 7 轮 P2-6）', async () => {
+	const sessionId = 'session-contradictory';
+	const { engine, activated, resolveReview } = makeHarness(sessionId, () => Promise.resolve({ reasoning: { efforts: [] } }), { manual: true });
+	await engine.handleSession(sessionRequest(sessionId, true));
+	await tick(60);
+	assert.equal(activated.length, 1, '单审查员模式只派 1 名');
+	// 合法 JSON、verdict=fail，但 findings 为空：parse 成功却自相矛盾 → mergeVerdict 判 unparsed。
+	resolveReview(0, { reviewId: 'rg-contra', round: 1, verdict: 'fail', counts: { P0: 0, P1: 0, P2: 0 }, findings: [] });
+	await tick(120);
+	const gate = engine.stateFor(sessionId).gates.find((row) => row.rootSessionId === sessionId);
+	assert.ok(gate, '应能读到闸门状态');
+	const record = gate.records[gate.records.length - 1];
+	assert.ok(record, '应有一条失败记录');
+	assert.equal(record.verdict, 'unparsed', '自相矛盾的结论不能放行');
+	assert.match(String(record.error), /自相矛盾/u);
+	assert.doesNotMatch(String(record.error), /没解析出结论 JSON/u, 'JSON 已解析成功，不能把用户引去改提示词');
+	assert.notEqual(gate.phase, 'passed', '自相矛盾的结论不得放行');
+	engine.dispose();
+});
