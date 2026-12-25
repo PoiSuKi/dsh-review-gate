@@ -1,4 +1,4 @@
-# 安装教程 · dsh-review-gate 0.1.45（在另一台 DSH 上部署）
+# 安装教程 · dsh-review-gate 0.1.46（在另一台 DSH 上部署）
 
 本文只讲"怎么在另一台机器上装好并验证"。设计、消息格式、验收对照见 `README.md`、`docs/MESSAGE-FORMAT.md`、`docs/ACCEPTANCE.md`。
 
@@ -22,10 +22,10 @@ profile 路径（下文用 `<PROFILE>` 代指）：
 
 ## 1. 拿到安装包
 
-`dsh-review-gate-0.1.45.zip` 里有：
+`dsh-review-gate-0.1.46.zip` 里有：
 
 ```
-dsh-review-gate-0.1.45.tgz     ← 真正的安装包（npm pack 产物，含 test/ 下的两个测试文件）
+dsh-review-gate-0.1.46.tgz     ← 真正的安装包（npm pack 产物，含 lib/ 分层模块与 test/ 下的六个测试文件）
 README.md                     ← 功能、设计、设置项、触发条件、更新日志、验收对照
 INSTALL.md                    ← 本文
 LICENSE                       ← MIT
@@ -45,7 +45,7 @@ DSH 自带 `plugin_manager`（GUI「插件」页用的是同一条通道），�
 **A-1 在 DSH 会话里让 agent 执行一条工具调用：**
 
 ```
-plugin_manager install_bundle  target="D:\plugins\dsh-review-gate-0.1.45.tgz"
+plugin_manager install_bundle  target="D:\plugins\dsh-review-gate-0.1.46.tgz"
 ```
 
 把 target 换成你解压后的实际路径（macOS/Linux 用 `/Users/you/plugins/...`）。
@@ -54,7 +54,7 @@ plugin_manager install_bundle  target="D:\plugins\dsh-review-gate-0.1.45.tgz"
 
 ```json
 {"stage":"enable","enabled":true,"changed":true,"application":"applied",
- "bundle":"dsh-review-gate","version":"0.1.45","warnings":[]}
+ "bundle":"dsh-review-gate","version":"0.1.46","warnings":[]}
 ```
 
 `application: "applied"` 表示**不需要重启**，热生效。
@@ -63,13 +63,13 @@ plugin_manager install_bundle  target="D:\plugins\dsh-review-gate-0.1.45.tgz"
 
 **A-3 刷新浏览器页面**（F5），然后在设置侧栏找到「交付前审查」。
 
-**A-4 如果你更想点界面：** GUI → 插件（Plugins）→ 安装/从文件安装 → 选 `dsh-review-gate-0.1.45.tgz`。不同版本这页的文案略有差别，效果与 A-1 等价。
+**A-4 如果你更想点界面：** GUI → 插件（Plugins）→ 安装/从文件安装 → 选 `dsh-review-gate-0.1.46.tgz`。不同版本这页的文案略有差别，效果与 A-1 等价。
 
 ---
 
 ## 3. 方式 B：手工部署（没有插件管理器 / 想完全离线）
 
-1. 解压 `dsh-review-gate-0.1.45.tgz`（就是个 tar.gz），把里面的 `package/` 目录整份拷成：
+1. 解压 `dsh-review-gate-0.1.46.tgz`（就是个 tar.gz），把里面的 `package/` 目录整份拷成：
 
    ```
    <PROFILE>\node_modules\dsh-review-gate\
@@ -81,14 +81,14 @@ plugin_manager install_bundle  target="D:\plugins\dsh-review-gate-0.1.45.tgz"
    └── icon.svg
    ```
 
-   Windows 上 `tar -xzf dsh-review-gate-0.1.45.tgz`（Win10+ 自带 tar），或 7-Zip 解两遍。
+   Windows 上 `tar -xzf dsh-review-gate-0.1.46.tgz`（Win10+ 自带 tar），或 7-Zip 解两遍。
 
 2. 编辑 `<PROFILE>\package.json`，加两处：
 
    ```jsonc
    {
      "dependencies": {
-       "dsh-review-gate": "file:D:/plugins/dsh-review-gate-0.1.45.tgz"   // 或 "link:D:/.../dsh-review-gate"
+       "dsh-review-gate": "file:D:/plugins/dsh-review-gate-0.1.46.tgz"   // 或 "link:D:/.../dsh-review-gate"
      },
      "dsh": {
        "profile": {
@@ -174,7 +174,7 @@ plugin_manager remove_bundle target="dsh-review-gate"
 
 ## 9. 包内容与兼容性
 
-- 10 个文件：`package.json`、`cordis.patch.yml`、`index.js`（Host）、`client.js`（Browser）、`prompt-default.mjs`（默认提示词）、`icon.svg`、`README.md`、`INSTALL.md`、`docs/ACCEPTANCE.md`、`docs/MESSAGE-FORMAT.md`。
+- 安装包内容：`package.json`、`cordis.patch.yml`、`index.js`（组合根）、`lib/`（`config.js`、`engine.js`、`routes.js`、`domain/` 6 个纯函数模块、`infra/` 3 个适配模块）、`client.js`（Browser）、`prompt-default.mjs`（默认提示词）、`icon.svg`、`README.md`、`INSTALL.md`、`LICENSE`、`market-index.json`、`docs/ACCEPTANCE.md`、`docs/MESSAGE-FORMAT.md`、`test/`（6 个测试文件）。
 - 外部依赖：仅 `@deepseek-ai/schemastery`（由宿主 profile 提供，不需要单独装）。
-- 用到的宿主能力：`subagents.startActivation / capacityOf`、`llm.listProviders / listModels / resolveModelInfo`、`settings.update`、`connection.fetch.register`、事件 `tools/post-execute`、`subagent/start`、`subagent/end`、`agent/status`；客户端 `slots.inject('settings.section')`、`slots.inject('conversation.session.header.utilities')`、`locale.register`。
+- 用到的宿主能力：`subagents.startActivation / capacityOf`、`llm.listProviders / listModels / resolveModelInfo`、`settings.update`、`connection.fetch.register`、事件 `tools/result`、`subagent/start`、`subagent/end`、`agent/status`；客户端 `slots.inject('settings.section')`、`slots.inject('conversation.session.header.utilities')`、`locale.register`。
 - 与参考插件 `dsh-prompt-rewriter` 用的是同一套设置读写姿势（`Config` + `.volatile()` + `settings.update(短 ns, patch)`），不另造配置机制。

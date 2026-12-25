@@ -16,6 +16,17 @@ window.__ModuleLoader__.load({
 	factory(require) {
 		const React = require('react');
 		const h = React.createElement;
+		// 浮层焦点陷阱的可聚焦元素（第 5 轮 P2-5：summary 是原生可聚焦的，漏掉它会让键盘用户
+		// 在审查进行中无法展开历史轮次与「查看原文」）。过滤时再排除 disabled 与 tabIndex === -1。
+		const FOCUSABLE = 'button, [href], input, select, textarea, summary, audio[controls], video[controls], [contenteditable="true"], [tabindex]:not([tabindex="-1"])';
+		// 第 6 轮 P2-2：折叠起来的 details 里的按钮仍在 DOM 中，disabled 为 false、tabIndex 为 0，
+		// 用户看不见也 Tab 不到。只按 disabled / tabIndex 过滤会让首尾索引失真（在关闭按钮上
+		// Shift+Tab 落到隐藏的重试按钮上）。getClientRects().length > 0 才是「真的渲染出来了」。
+		// 对话框内循环与外部回落共用这一个列表，避免两处过滤条件再次分叉。
+		const getFocusable = (root) => [...root.querySelectorAll(FOCUSABLE)].filter((node) => !node.disabled && node.tabIndex !== -1 && typeof node.getClientRects === 'function' && node.getClientRects().length > 0);
+		// 与服务端 clampInt(value, 1, 6, 3) 同一套规则：只有空串 / 非数字才回落 3，输入 0 钳到 1。
+		// 以前写成 Number(roundsDraft) || 3，0 被当假值显示成 3，与提示的 1–6 区间不符（第 4 轮 P2-3）。
+		const clampRoundsDraft = (value) => { const n = Number.parseInt(String(value ?? '').trim(), 10); return Math.min(6, Math.max(1, Number.isFinite(n) ? Math.round(n) : 3)); };
 
 		// react-dom 只在需要 portal 时用；拿不到就退回原位渲染。
 		const createPortal = (() => {
@@ -355,10 +366,11 @@ window.__ModuleLoader__.load({
 			);
 		}
 
-		function Findings({ findings, t }) {
+		function Findings({ findings, total, t }) {
 			if (!Array.isArray(findings) || findings.length === 0) return null;
 			const LIMIT = 60;
-			const rest = findings.length - LIMIT;
+			// 服务端已把实时/历史清单截到 60 条，折叠数只能看服务端给的 findingsTotal。
+			const rest = Math.max(0, (typeof total === 'number' ? total : findings.length) - LIMIT);
 			return h(
 				'ul',
 				{ style: { margin: '4px 0 0', paddingLeft: 16, fontSize: 12, lineHeight: 1.7 } },
@@ -525,7 +537,7 @@ window.__ModuleLoader__.load({
 					)
 					: null,
 				Array.isArray(gate?.dirtyFiles) && gate.dirtyFiles.length > 0
-					? h('div', { style: muted }, `${tx('dirty')}${tx('sepColon')}${gate.dirtyFiles.length} · ${gate.dirtyFiles.slice(0, 4).join(tx('sepComma'))}${gate.dirtyFiles.length > 4 ? ` ${tx('ellipsis')}` : ''}`)
+					? h('div', { style: muted }, `${tx('dirty')}${tx('sepColon')}${typeof gate.dirtyTotal === 'number' ? gate.dirtyTotal : gate.dirtyFiles.length} · ${gate.dirtyFiles.slice(0, 4).join(tx('sepComma'))}${gate.dirtyFiles.length > 4 ? ` ${tx('ellipsis')}` : ''}${typeof gate.dirtyTotal === 'number' && gate.dirtyTotal > gate.dirtyFiles.length ? ` · ${tx('dirtyShown').replace('{n}', String(gate.dirtyFiles.length))}` : ''}`)
 					: null,
 				gate?.stateFile
 					? h(
@@ -539,7 +551,7 @@ window.__ModuleLoader__.load({
 						),
 					)
 					: null,
-				h(Findings, { findings: gate?.findings, t: tx }),
+				h(Findings, { findings: gate?.findings, total: gate?.findingsTotal, t: tx }),
 				records.length > 0
 					? h(
 						'details',
@@ -569,7 +581,7 @@ window.__ModuleLoader__.load({
 										),
 									),
 									record.error ? h('div', { style: { fontSize: 12, color: '#c0392b' } }, record.error) : null,
-									h(Findings, { findings: record.findings, t: tx }),
+									h(Findings, { findings: record.findings, total: record.findingsTotal, t: tx }),
 									h(ReportPeek, { record, rootSessionId: gate?.rootSessionId, t: tx }),
 								),
 							)
@@ -612,12 +624,11 @@ window.__ModuleLoader__.load({
 					// 这时下面的 first/last 判断永远不成立，Tab 会一路跑到遮罩后面的页面上（第 26 轮 P2-1）。
 					if (!root.contains(document.activeElement)) {
 						event.preventDefault();
-						const fallback = [...root.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')].filter((node) => !node.disabled);
+						const fallback = getFocusable(root);
 						if (fallback.length > 0) (event.shiftKey ? fallback[fallback.length - 1] : fallback[0]).focus?.();
 						return;
 					}
-					const items = [...root.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')]
-						.filter((node) => !node.disabled);
+					const items = getFocusable(root);
 					if (items.length === 0) return;
 					const first = items[0];
 					const last = items[items.length - 1];
@@ -1264,7 +1275,7 @@ window.__ModuleLoader__.load({
 							onChange: (event) => setRoundsDraft(event.target.value),
 							onBlur: async () => {
 								// 点进点出也会触发 onBlur：值没变就不该写设置、弹提示、闪一次 busy（第 27 轮 P2-4）。
-								const nextRounds = Math.min(6, Math.max(1, Number(roundsDraft) || 3));
+								const nextRounds = clampRoundsDraft(roundsDraft);
 								if (nextRounds === Number(values.maxRounds ?? 3)) { setRoundsDraft(String(nextRounds)); return; }
 								const saved = await save({ maxRounds: nextRounds }, msg(tx, 'savedRounds', '复审轮数已保存'));
 								// 服务端钳制后的值回写输入框，避免「显示 10、实际 6」。
@@ -1397,6 +1408,7 @@ window.__ModuleLoader__.load({
 			notDispatched: '未派遣',
 			lastError: '最近错误',
 			dirty: '待审改动',
+			dirtyShown: '仅列出前 {n} 个',
 			storage: '状态与流水账',
 			entryIdle: '审查',
 			noSession: '这个入口没拿到会话 id，请到「设置 → 交付前审查」的审查进度区触发。',
@@ -1555,6 +1567,7 @@ window.__ModuleLoader__.load({
 			notDispatched: 'not dispatched',
 			lastError: 'Last error',
 			dirty: 'Pending changes',
+			dirtyShown: 'only the first {n} listed',
 			storage: 'State & journal',
 			entryIdle: 'Review',
 			noSession: 'This entry did not receive a session id. Trigger it from Settings → Pre-delivery review.',

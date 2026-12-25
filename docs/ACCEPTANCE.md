@@ -94,6 +94,101 @@
 | 轮询不重叠 | `client.js` `usePoll` 的 `busy` ref | 宿主慢响应时，Network 面板里 `/api/review-gate/state` 不出现并发堆积 |
 | 同一文件多写法去重 | `pathKey()` / `addDirty()` / `dropDirty()` | 子 agent 用绝对路径写 `app/index.js`、主 agent 用 `apply_patch` 的相对路径再改，待审计数仍为 1 |
 
+## 0.1.46：审查周期连续性 + 分层解耦
+
+需求（m05598，m05677 确认无 P3）：闸门放行但仍有 P2 时，主 agent 改完再派不能把计数从第 1 轮重算，也不能丢掉前几轮的问题；把项目依赖梳理成分层结构；审核通过后经 `gh` CLI 推送。
+
+| 行为 | 代码位置 | 可验证方式 |
+| --- | --- | --- |
+| 放行但仍有未关闭问题时，下一轮仍是复审、轮次接着数 | `lib/domain/cycle.js` `isRecheckReview(gate)`（`phase !== 'passed' || hasOpenFindings(findings)`）/ `planRound(gate)`；`lib/engine.js` `runReview` 开头用 `planRound` 的结果决定是否清空与轮次号 | `node --test test/cycle.test.mjs`「放行但仍有 open P2：下一轮是复审，轮次接着数…」；真机：放行后修 P2 → 下一轮 `round` 递增、`counts` 不清零 |
+| 前几轮未关闭的问题带给独立审查员 | `previousFindingsFor(gate, recheck)` 只留 `status !== 'fixed'` → `renderPrompt({ previousFindings })` 的 `{{recheckBlock}}` | `test/cycle.test.mjs` 断言提示词含 `P2-1` / 旧问题标题、不含已 `fixed` 的旧问题；审查员报告里的旧问题被逐条核对 |
+| 审查员漏报旧问题时不会静默消失 | `carriedFindings(previous, findings, cwd)` 补录为 `unverified`；`countOpen` 计入 `open`/`unverified` | `test/cycle.test.mjs` 的 `silent` 断言 `countOpen(silent).P2 === 1` |
+| 只有全部 fixed 且已放行才开新周期（轮次归 1、清旧清单） | `planRound` 的 `reset = !recheck && phase === 'passed'`；`runReview` 只读计划，真正清空 `findings / counts / round` 推迟到成功收尾的 `finalizeRound`（准备期失败或被中止不丢上一轮清单） | `test/cycle.test.mjs`「已放行且上一轮问题全部 fixed…」；整条闭环用例最后一步 |
+| 放行 / 阻断 / awaiting-fix 的阶段推导集中到纯函数 | `phaseAfterRound({ counts, blockOn, round, maxRounds })`（`finalizeRound` 成功分支唯一的阶段赋值） | `test/cycle.test.mjs`「phaseAfterRound…」 |
+| 分层依赖：组合根只组装、routes 只注册、engine 编排、config 管配置、infra 管宿主与磁盘、domain 纯函数 | `index.js`（无 `node:fs`、≤140 行）；`lib/routes.js`（零 import）；`lib/engine.js` 只 import `./domain/*`、`./config.js`、`./infra/*`；`lib/config.js` 只 import schema 库 / 默认提示词 / `./domain/*`；`lib/domain/*` 只允许同目录 + `prompt-default.mjs` + `node:path`；`lib/infra/storage.js` 是唯一碰 `node:fs` 的模块 | `node --test test/layers.test.mjs`（8 条静态断言）；`npm run check` 逐个 `node --check` 全部服务端模块 |
+| 持久化边界收口到 `lib/infra/storage.js` | `readStateText` / `writeStateText` / `statFile` / `readTextFile` / `readReportFile`；`lib/engine.js` 不再 import `node:fs` | `test/layers.test.mjs`「分层结果：fs 只出现在 storage」 |
+| 重构后行为不变（旧回归全绿） | `test/parse.test.mjs` 改为直接 import `lib/domain/*`，不再从 `index.js` 切片；`test/i18n.test.mjs` 改为扫描 `lib/` 全部模块抽枚举 | `node --test`：parse / i18n / cycle / layers 四组全过 |
+| 引擎可在宿主模块解析链下加载并处理开关请求 | 冒烟脚本在 profile 的 `node_modules` 内：`createEngine(ctx)` → `handleSession` 开启 → `handleRun` 未开开关 409 → 关闭 → 持久化 `sessions` 往返 | `SMOKE_OK`（15 个 engine API 齐全，新会话默认 `session.enabled !== true`） |
+### 0.1.46 第 1 轮独立复审修复（`rg-1-93rhc`：P1 ×2、P2 ×5）
+
+| 问题 | 修复 | 回归 |
+| --- | --- | --- |
+| P1-1 团队报告去重时先到 `fixed` 后到 `open` 被丢掉 | `mergeTeamFindings(list, cwd)` 按 `severity|file|line|title` 合并，`fixed` 遇到 `open`/`unverified` 升级为未修并保留 `previous`/`detail`/`suggestion` | `test/cycle.test.mjs`「团队审查合并…」 |
+| P1-2 `dispose()` 不拦 pending，旧引擎卸载后仍派审查员 / 回写 | `disposed` 标志拦 `pushLog`/`touch`/`persist`/`dispatch`/`maybeDispatch`；`runReview` 每个 await 之后复查；catch 中 `allSettled` 收掉已派 activation；`dispose` 先置标志再 `persistNow()` | `test/engine.test.mjs`「dispose 落在预备期…」 |
+| P2-1 `repairBareValues` 数字/true/false 只看首字符 | 数字整段正则 + 后接分隔符；`true/false/null` 整词比对 | `test/parse.test.mjs`「数字前缀与后接中文的 true/false…」 |
+| P2-2 闸门第二梯队淘汰会删掉「已放行但仍有 open 问题」的闸门 | `pickStaleGate(items, currentId, busy)` 排除有 open 问题、awaiting-fix、hold、busy 的闸门 | `test/cycle.test.mjs`「闸门淘汰第二梯队…」 |
+| P2-3 `plan.reset` 在异步准备前就清空 findings/counts/round | 清空挪进 `finalizeRound` 成功分支 | `test/cycle.test.mjs` 整条闭环 |
+| P2-4/P2-5 预备期关闭后立刻开启：`pendingAbort` 残留误杀旧轮且无人补发 | `pendingAbort` 改按轮次代号（`dispatchSeq` token）比对的 Map；`handleSession` 开启时撤销旧标记并登记 `retryAfterPending`，`dispatch` 的 finally 按最新状态补发 | `test/engine.test.mjs`「预备期里关闭再立刻开启…」 |
+
+**第 2 轮复审（`rg-2-heoun`，pass）：** 新增 P2-6「审查员已派出后关闭再立刻开启，补发被 `!run.finished` 挡住」。`dispatch` 的 finally 只按 `retry && !disposed && sessionReview.has(id)` 判断，再核对最新闸门的 dirty / phase / inflight / pending；`engine.test.mjs` 第 3 条覆盖（旧轮 abort 后 60ms reject → 补发一轮，`activated === 2`、`phase === 'passed'`）。`node --test`：**54 / 54 通过**（parse / i18n / cycle / layers / engine 五组；第 3 轮后为 58 / 58）。
+
+**第 3 轮独立复审（`rg-3-gcefg`，fail，P0 0 / P1 1 / P2 3）：**
+
+| 问题 | 修复 | 回归 |
+| --- | --- | --- |
+| P1-1 审查期间再次改写的文件被当成已审清掉 | `addDirty` 记写入代次 `writeSeq`/`dirtyGen`；`runReview` 拍 `reviewedVersions`/`dispatchStat` 写进 record；`finalizeRound` 只对代次未变的文件 `dropDirty`，变了的保留并记日志 | `test/engine.test.mjs`「审查期间对同一文件的再次改写不会被静默吞掉…」 |
+| P2-1 冷却定时器不复查自动复审开关 | 回调里重新 `readPrefs` 并检查 `enabled/autoRecheck/sessionReview/holdUntilManual/phase`；`handleSettings` 关掉开关时清 `recheckTimer` | `test/engine.test.mjs`「冷却期内关掉自动复审…」 |
+| P2-2 JSON null / 数组请求体抛 TypeError | `handleSettings` 先校验 `body` 与 `body.patch` 是普通对象，否则 400 | `test/engine.test.mjs`「设置接口：JSON null / 数组请求体返回 400…」 |
+| P2-3 实时与历史 findings 无上限 | `stateFor` 各截 60 条并给出 `findingsTotal`；前端按全量算「还有 N 条」 | `test/engine.test.mjs`「状态投影：实时与历史清单都截到 60 条…」 |
+
+`node --test`：**58 / 58 通过**（parse / i18n / cycle / layers / engine 五组）。
+
+**第 4 轮独立复审（`rg-4-hibkm`，pass，P0 0 / P1 0 / P2 1）：** 第 3 轮 4 条全部 fixed。新增 **P2-4**：`serializeGate` 的 records 截断前落盘 `findingsTotal`；`stateFor` 历史投影优先用落盘的 `findingsTotal`；`test/engine.test.mjs`「状态投影」用例追加落盘重载往返断言。`node --test`：**58 / 58 通过**。
+
+**第 5 轮独立复审（`rg-5-xelsr`，fail，P0 0 / P1 2 / P2 4；上轮 P2-4 fixed）：** 本轮修 **P1-1**（新周期首轮失败后重试被判成复审、轮次跳号、提前 `blocked`；`cycleResetPending` 落盘标记：`lib/domain/cycle.js` 的 `isRecheckReview`/`planRound`，`lib/engine.js` 的 `runReview` 置位、`finalizeRound` 成功清、`handleRun` reset 清）、**P1-2**（`repairBareValues` 裸值结束条件补 `]`，数组末项字段不再吞掉右方括号）、**P2-3**（裸值转义改 `JSON.stringify(raw)`）、**P2-5**（`client.js` 焦点陷阱选择器抽成 `FOCUSABLE`，补 `summary`/`audio,video[controls]`/`contenteditable`）、**P2-6**（`stateFor` 新增 `dirtyTotal`，卡片显示全量、「仅列出前 N 个」）、**P2-7**（`looksLikeReport` 要求 `findings` 缺省或为数组）。回归：`test/parse.test.mjs` +2 条、`test/engine.test.mjs` +2 条，全量 62 / 62 通过。
+**第 6 轮独立复审（`rg-6-8cs1e`，fail，P0 0 / P1 1 / P2 1；第 5 轮 6 条全部 fixed）：** 新增 **P1-1**（第 5 轮修法引入的回归）：`repairBareValues` 在裸值正文出现 `}]` 时于内部 `}` 提前截断，吞掉右花括号导致整份报告 unparsed；`lib/domain/report.js` 改为维护裸值内部的 `{}` / `[]` 嵌套深度，深度未归零的括号只当正文，深度为 0 的 `}` 后接 `]` 时再向后看一眼确认真的是结构收尾（`}` / `]` / `,` / 结尾）。新增 **P2-2**：浮层焦点陷阱未过滤未渲染元素，折叠 `details` 里的重试按钮会使首尾索引失真；`client.js` 抽出 `getFocusable(root)` 并追加 `getClientRects().length > 0`，两处焦点逻辑共用。
+
+| 行为 | 代码位置 | 可验证方式 |
+| --- | --- | --- |
+| 裸值含 `}]` / 成对括号仍能解析 | `lib/domain/report.js` `repairBareValues` 的深度跟踪 | `test/parse.test.mjs`「裸值正文里的 `}]` 与成对括号不会被当成对象收尾」 |
+| 焦点陷阱只收录已渲染元素 | `client.js` `getFocusable(root)`（`FOCUSABLE` 下方） | `test/client.test.mjs` 两条用例 |
+| 全量回归 | — | `node --test`：65 / 65 通过 |
+
+**重启后复审（`rg-1-15rnm`，fail，P0 0 / P1 1 / P2 1）：** 新增 **P1-2**：`repairBareValues` 裸值含未闭合左括号且位于对象最后字段时（`缺少 [ 未闭合`、`代码 if (x) { return;` 等）会吞掉结构收尾；`sliceBalancedObject` 遇到裸值里的未配平 `{` 也会提前截断。`lib/domain/report.js` 改为「候选结尾最近优先 + JSON.parse 验证」的递归修补（`bareEnds` / `closesStructure` / `looksLikeJson` / `repairKeys`），并在切片前先修补裸值。新增 **P2-3**：`renderPrompt` 的连续 `replaceAll` 让上一轮问题正文里的 `{{reportContract}}` 字面量被二次展开；改为对原始模板单次正则扫描。
+
+| 行为 | 代码位置 | 可验证方式 |
+| --- | --- | --- |
+| 裸值含未闭合 `[` / `{` 且为最后字段仍可解析 | `lib/domain/report.js` `bareEnds` / `repairKeys` | `test/parse.test.mjs`「裸值里有未闭合的 [ 或 { 且是对象最后一个字段」 |
+| 上一轮问题里的占位符字面量不被二次展开 | `lib/domain/prompt.js` `renderPrompt` 单次正则替换 | `test/cycle.test.mjs`「{{reportContract}} / {{recheckBlock}} 字面量不会被二次展开」 |
+| 全量回归 | — | `npm run check` 通过；`node --test`：67 / 67 通过 |
+
+
+## 0.1.46 第 2 轮独立复审修复 + 返回文案调整
+
+| 项 | 代码位置 | 运行路径 / 怎么验 |
+| --- | --- | --- |
+| P1-2 括号开头的裸值按完整 token 判定 | `lib/domain/report.js` `jsonValueEnd()` / `isDelimiterAt()` / `repairKeys()` | 审查员输出 `detail:[0 未校验`、`detail:{a: 1 未校验`、`detail:[0] 未校验` → `repairBareValues` 包成字符串 → `extractJsonBlock` 返回对象；`test/parse.test.mjs` |
+| P1-3 逗号加引号不再提前终止候选 | `lib/domain/report.js` `bareEnds()` | `detail` 含 `遍历"a", "b"两个字段` 且位于最后字段 → 整轮照常解析；`test/parse.test.mjs` |
+| P1-4 成对括号收尾取净深度为 0 的边界 | `lib/domain/report.js` `balancedBody()` / `repairKeys()` | `detail:数组 [{a}]`、`detail:嵌套 [{a:{b:1}}]` → detail 逐字保留；`test/parse.test.mjs` |
+| P2-1 团队降级后日志与历史记录一致 | `lib/engine.js` `runReview()`（派遣日志移到降级判断之后）/ `finalizeRound` 两处 `team: teamCount > 1` | 并发上限 2 + 团队开关 → 日志不含「团队协作」、含「并发上限 2 …按单审查员审查」、`state.json` 该记录 `team=false`；`test/engine.test.mjs` |
+| 返回文案：放行后遗留问题交主 agent 自判 | `prompt-default.mjs` `REPORT_CONTRACT` 新增第 3 条 / `DEFAULT_PROMPT` 第 79 行与【分级】新条目 | 默认提示词渲染结果含「给主 agent 的下一步」与三种分支句式；未放行仍要求必须修复阻断问题；`test/cycle.test.mjs` |
+| 回传通道不变 | `lib/engine.js` `startActivation({ delivery: 'parent' })`；`lib/domain/prompt.js` `renderPrompt` 单次注入 `{{reportContract}}` | 审查员最终回复原文投递给当前会话主 agent；插件未新增拼装反馈消息的逻辑，放行判定 / 计数 / 检测 / 修复代码未改 |
+
+## 0.1.46 第 3 轮独立复审修复（`rg-3-wbqci`）
+
+| 项 | 代码位置 | 运行路径 / 怎么验 |
+| --- | --- | --- |
+| P1-5 裸值修补不再指数回溯 | `lib/domain/report.js` `repairBareValues()` / `repairKeys()` / `REPAIR_STEP_BUDGET` / `REPAIR_TIME_BUDGET_MS` / `plausibleEnd()` | 4 个裸字段各含 15 处「逗号加引号」的完整 json 报告 → `extractJsonBlock` 300ms 内返回、四个字段逐字保留；`test/parse.test.mjs` |
+| P2-2 超过 240 个成对括号仍保留真实收尾 | `lib/domain/report.js` `bareEnds()`（强候选优先：后跟 `}`/`]`/文末/`, "key":` 的成对括号、逗号加键名；弱候选：后跟 `, {` 的成对括号） | 241 个 `{a:i}` 逗号连接加「 未校验」作 detail 最后字段 → `extractJsonBlock` 返回且 detail 逐字保留；`test/parse.test.mjs` |
+
+## 0.1.46 第 4 轮独立复审修复（`rg-4-3jqhw`）
+
+| 项 | 代码位置 | 运行路径 / 怎么验 |
+| --- | --- | --- |
+| P1-6 修补预算整篇共享、次数封顶 | `lib/domain/report.js` `newRepairState()` / `REPAIR_CALL_BUDGET` / `canRepair()` / `repairBareValues(text, shared)` / `extractJsonBlock()` / `repairKeys()` 的 `exhausted()` | 60 个 js 围栏 + 3 个高候选裸字段的畸形报告 → `extractJsonBlock` 返回 `undefined` 且 `< 300ms`；`test/parse.test.mjs` |
+| P1-7 `previous` 只核销同文件同问题 | `lib/domain/findings.js` `carriedFindings()`（`prev:` 键带 `fileKey` + `sameIssue`） | 团队模式 `a.js`/`b.js` 同 `P1-1`，只核销 `a.js` → `b.js` 以 `unverified` 补录；`test/parse.test.mjs` |
+| P2-2 强候选超 240 时保尾 | `lib/domain/report.js` `bareEnds()`（头 200 + 强尾 30 + 弱尾 4 + 原始尾 4） | 241 个 `x{i}, "k{i}": v` 候选的裸 detail → `extractJsonBlock` 返回且 `detail` 逐字保留；`test/parse.test.mjs` |
+| P2-3 最多复审输入 0 钳到 1 | `client.js` `clampRoundsDraft()`（`onBlur` 调用） | `clampRoundsDraft("0") === 1`、空串/非数字为 3、`"10"` 为 6；`test/client.test.mjs` |
+
+## 0.1.46 第 5 轮独立复审：pass + 3 条 P2 顺手修复（`rg-5-f9hve`）
+
+| 项 | 代码位置 | 运行路径 / 怎么验 |
+| --- | --- | --- |
+| 第 4 轮 4 条 fixed | `lib/domain/report.js`、`lib/domain/findings.js`、`client.js` | 审查员实测 60/120/240/480 个围栏 50–71ms，`npm test` 76/76 |
+| P2-4 删除不可达分支 | `lib/engine.js` `runReview` 里 `mergeVerdict` 之后的 `verdict === 'unparsed' && openCount === 0 && anyFail` 日志 | 自述 fail 却 0 条未修问题时记日志并按 unparsed 处理 |
+| P2-5 设置开关只收布尔 | `lib/engine.js` `handleSettings` 的 `enabled`/`team`/`autoRecheck` 校验 | POST 字符串 `"false"` → 400 且设置不变；`test/engine.test.mjs` |
+| P2-6 空标题回退与同题判定 | `lib/domain/findings.js` `normalizeFindings` / `carriedFindings` 的 `sameIssue` | 空标题 + 行号漂移的旧问题仍以 `unverified` 补录；`test/parse.test.mjs` |
+
 ## 0.1.41：会话审查控制（「本会话开启审查」）
 
 需求：会话右上角插件面板里新增「本会话开启审查」，**默认关闭**（所有新会话默认不审），只有打开才在交付前审查；已开启并审过的会话再关掉，后续不再审，除非重新打开。

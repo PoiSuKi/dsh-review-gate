@@ -1,6 +1,6 @@
 {
   "name": "dsh-review-gate",
-  "version": "0.1.45",
+  "version": "0.1.46",
   "description": "交付前独立审查闸门：用设置里选定的模型另派独立 agent 做 P0/P1/P2 分级代码审查，回传主 agent，改完自动复审，进度可见。",
   "type": "module",
   "icon": "icon.svg",
@@ -11,6 +11,7 @@
   },
   "files": [
     "index.js",
+    "lib/",
     "client.js",
     "prompt-default.mjs",
     "cordis.patch.yml",
@@ -49,7 +50,7 @@
     "node": ">=22.0.0"
   },
   "scripts": {
-    "check": "node --check index.js && node --check client.js",
+    "check": "node --check index.js && node --check client.js && node --check lib/config.js && node --check lib/engine.js && node --check lib/routes.js && node --check lib/domain/cycle.js && node --check lib/domain/findings.js && node --check lib/domain/prompt.js && node --check lib/domain/report.js && node --check lib/domain/settings.js && node --check lib/domain/tools.js && node --check lib/infra/host.js && node --check lib/infra/model-router.js && node --check lib/infra/storage.js",
     "test": "node --test"
   }
 }

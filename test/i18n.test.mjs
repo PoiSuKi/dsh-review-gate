@@ -4,13 +4,13 @@
  * 宿主的取词规则是「当前语言没有这个键，就去另一门语言里找」。所以 zh 少一个键，
  * 中文界面就会蹦出英文 —— 这正是 0.1.30 那次「设置页一半中文一半英文」的根因，
  * 当时是靠 `msg(tx, key, '中文兜底')` 的兜底字面量顶着，键一直没进词典。
- * 这个测试盯两件事：zh 与 en 的键集合必须完全相同；代码里被引用的键必须存在。
+ * 这个测试盯三件事：zh 与 en 的键集合必须完全相同；代码里被引用的键必须存在；同一门语言里不能有重复键。
  *
  *   npm test            → node --test
  *   node test/i18n.test.mjs
  */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -106,7 +106,17 @@ test('zh / en 都没有重复键', () => {
 	}
 });
 
-const INDEX = readFileSync(join(HERE, '..', 'index.js'), 'utf8');
+// 服务端枚举值住在 lib/ 下（分层之后 index.js 只剩组合根）：把 lib 的 .js 全拼起来再抽。
+const LIB_DIR = join(HERE, '..', 'lib');
+const libFiles = (function walk(dir) {
+	return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+		const full = join(dir, entry.name);
+		if (entry.isDirectory()) return walk(full);
+		return entry.name.endsWith('.js') ? [full] : [];
+	});
+})(LIB_DIR);
+assert.ok(libFiles.length >= 8, `lib/ 下只找到 ${libFiles.length} 个模块，目录结构可能变了`);
+const INDEX = libFiles.map((file) => readFileSync(file, 'utf8')).join('\n');
 const KEY_CHARS = '[A-Za-z0-9_.-]+';
 
 /** 服务端用 `verdict = 'pass'` / `stopReason: 'max-tokens'` 这类写法给枚举赋值。 */

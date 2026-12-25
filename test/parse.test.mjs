@@ -1,189 +1,38 @@
 /**
  * 纯函数回归测试（node:test）。
  *
- * 这里**不 import** index.js：它是宿主插件模块，`import z from '@deepseek-ai/schemastery'`
- * 只在 profile 的解析链里成立，源码目录直接 import 会解析失败。所以按源码文本切出
- * 纯函数再求值——和插件在宿主里的运行路径无关，只测算法本身。
+ * 分层之后测试直接 import lib/domain/*.js —— 这些是纯 ESM 模块，不依赖宿主包，
+ * 在源码目录就能跑；不再从 index.js 切源码求值。
  *
- *   npm test          → node --test
+ *   npm test          → node --test test/*.test.mjs
  *   node test/parse.test.mjs
  */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const SOURCE = readFileSync(join(HERE, '..', 'index.js'), 'utf8');
-
-/** 从 index.js 里切一段表达式（`const NAME = ...;` 或 `function NAME(){}`）。 */
-function slice(source, name) {
-	const decl = source.search(new RegExp(`(?:function ${name}\\s*\\(|const ${name}\\s*=)`, 'u'));
-	assert.ok(decl >= 0, `index.js 里找不到 ${name}`);
-	let from;
-	if (source.slice(decl).startsWith('function')) {
-		// 参数表可能是解构（`function f({ a, b })`）：先把括号配平，别把参数的 `}` 当成函数结束。
-		let depth = 0;
-		let close = -1;
-		for (let i = source.indexOf('(', decl); i < source.length; i += 1) {
-			if (source[i] === '(') depth += 1;
-			else if (source[i] === ')') {
-				depth -= 1;
-				if (depth === 0) {
-					close = i;
-					break;
-				}
-			}
-		}
-		assert.ok(close > 0, `${name} 的参数表没有闭合`);
-		from = source.indexOf('{', close);
-	} else {
-		// 表达式体：`=` 之后跳过空白；以 `/` 开头就是正则字面量，不能按括号配平切。
-		const eq = source.indexOf('=', decl);
-		let cursor = eq + 1;
-		while (cursor < source.length && /\s/u.test(source[cursor])) cursor += 1;
-		from = source[cursor] === '/' ? cursor : source.slice(decl).search(/[[({]/u) + decl;
-		// 箭头函数 `const f = (a, b) => { ... }`：参数表自己会先配平到 0，
-		// 得跳过 `=>`，否则切出来只剩一行参数表。
-		if (source[from] === '(') {
-			let depth = 0;
-			let close = -1;
-			for (let i = from; i < source.length; i += 1) {
-				if (source[i] === '(') depth += 1;
-				else if (source[i] === ')') {
-					depth -= 1;
-					if (depth === 0) {
-						close = i;
-						break;
-					}
-				}
-			}
-			const arrow = close > 0 ? source.slice(close + 1).match(/^\s*=>\s*/u) : null;
-			if (arrow) from = close + 1 + arrow[0].length;
-		}
-	}
-	// 正则字面量（`const RE = /a(b)/gu;`）里的小括号、引号都不该参与括号配平。
-	if (source[from] === '/') {
-		let inClass = false;
-		let escaped = false;
-		for (let i = from + 1; i < source.length; i += 1) {
-			const ch = source[i];
-			if (escaped) {
-				escaped = false;
-				continue;
-			}
-			if (ch === '\\') {
-				escaped = true;
-				continue;
-			}
-			if (ch === '[') inClass = true;
-			else if (ch === ']') inClass = false;
-			else if (ch === '/' && !inClass) {
-				const semi = source.indexOf(';', i);
-				return source.slice(decl, semi + 1);
-			}
-		}
-		throw new Error(`${name} 的正则字面量没有闭合`);
-	}
-	let depth = 0;
-	let quote = '';
-	let escaped = false;
-	for (let i = from; i < source.length; i += 1) {
-		const ch = source[i];
-		if (quote) {
-			if (escaped) escaped = false;
-			else if (ch === '\\') escaped = true;
-			else if (ch === quote) quote = '';
-			continue;
-		}
-		if (ch === '"' || ch === "'" || ch === '`') {
-			quote = ch;
-			continue;
-		}
-		if (ch === '{' || ch === '[' || ch === '(') depth += 1;
-		else if (ch === '}' || ch === ']' || ch === ')') {
-			depth -= 1;
-			if (depth === 0) return source.slice(decl, i + 1);
-		}
-	}
-	throw new Error(`${name} 没有闭合`);
-}
-
-const names = [
-	'sliceBalancedObject',
-	'looksLikeReport',
-	'repairBareValues',
-	'roundErrorText',
-	'extractJsonBlock',
-	'parseBlockOn',
-	'parseTriggerScope',
-	'parseReviewScope',
-	'isCodeFile',
-	'extractPatchPaths',
-	'extractPaths',
-	'normalizeFindings',
-	'countOpen',
-	'pathKey',
-	'keepOnHydrate',
-	'mergeVerdict',
-	'carriedFindings',
-	'isWriteTool',
-	'isFailedResult',
-	'classifyAbort',
-	'fileKey',
-	'recheckFindings',
-	'slimFinding',
-];
-const prelude = [
-	'SEVERITIES',
-	'CODE_EXTENSIONS',
-	'CODE_BARE_NAMES',
-	'PATCH_PATH_PATTERNS',
-	'PATH_KEYS',
-	'PATH_LIST_KEYS',
-	'PATCH_TEXT_KEYS',
-	'INLINE_PATH_PATTERN',
-	'clampInt',
-	'WRITE_TOOLS',
-	'NOT_FILE_TOOLS',
-]
-	.map((name) => `${slice(SOURCE, name)};`)
-	.join('\n');
-// UNVERIFIED_PREFIX 是纯字面量：slice() 对「等号右边没有括号」的 const 会走表达式分支
-// 取巧失败（search 返回 -1），把后面整段代码一起切进来，导致 SEVERITIES 重复声明。
-// 但不能手抄副本 —— 文案改了测试照样绿，而 `carriedBlocking` 的判定跟着真实文案走。
-// 用正则从源码直接取值，仍不依赖 slice()。
-const UNVERIFIED_PREFIX = SOURCE.match(/const UNVERIFIED_PREFIX = '([^']+)';/u)?.[1];
-assert.ok(UNVERIFIED_PREFIX, 'index.js 里找不到 UNVERIFIED_PREFIX 字面量');
-const body = names.map((name) => slice(SOURCE, name)).join('\n');
-const preludeText = `${prelude}\nconst UNVERIFIED_PREFIX = ${JSON.stringify(UNVERIFIED_PREFIX)};`;
-// isCodeFile 用到 `basename`，切片求值时补一个等价实现（只做路径最后一段）。
-const basename = (value) => String(value).replaceAll('\\', '/').split('/').filter(Boolean).pop() ?? '';
-const scope = new Function('basename', `${preludeText}\n${body}\nreturn { ${names.join(', ')} };`)(basename);
-const {
-	extractJsonBlock,
-	parseBlockOn,
-	parseTriggerScope,
-	parseReviewScope,
-	isCodeFile,
-	extractPatchPaths,
-	roundErrorText,
-	extractPaths,
-	normalizeFindings,
+import {
+	carriedFindings,
 	countOpen,
-	pathKey,
+	emptyCounts,
+	fileKey,
 	keepOnHydrate,
 	mergeVerdict,
-	carriedFindings,
-	isWriteTool,
-	isFailedResult,
-	classifyAbort,
-	fileKey,
-	repairBareValues,
+	normalizeFindings,
+	pathKey,
 	recheckFindings,
+	roundErrorText,
 	slimFinding,
-} = scope;
+} from '../lib/domain/findings.js';
+import { extractJsonBlock, looksLikeReport, repairBareValues } from '../lib/domain/report.js';
+import {
+	classifyAbort,
+	extractPatchPaths,
+	extractPaths,
+	isCodeFile,
+	isFailedResult,
+	isWriteTool,
+} from '../lib/domain/tools.js';
+import { parseBlockOn, parseReviewScope, parseTriggerScope } from '../lib/domain/settings.js';
 
 const FENCE = String.fromCharCode(96, 96, 96);
 
@@ -574,4 +423,216 @@ test('slimFinding：落盘只留 300 字并省略，previous 不落盘', () => {
 	assert.equal(short.detail, '短');
 	assert.equal(short.suggestion, '也不长');
 	assert.equal(slimFinding(undefined).detail, undefined);
+});
+
+test('repairBareValues：数字前缀与后接中文的 true/false 不算合法值（第 1 轮 P2-1）', () => {
+	// 审查员把中文裸值写成数字开头：旧实现只看首字符，把 `3 个调用点…` 当合法数字，
+	// 只输出 `3`，余下中文仍是裸文本，整块 JSON 依然解析失败。
+	const numeric = '{"verdict":"fail","findings":[{"id":"P1-1","detail":3 个调用点均未校验,"suggestion":补校验,"status":"open"}]}';
+	const fixedNumeric = JSON.parse(repairBareValues(numeric));
+	assert.equal(fixedNumeric.findings[0].detail, '3 个调用点均未校验');
+	assert.equal(fixedNumeric.findings[0].suggestion, '补校验');
+
+	// 布尔词后接中文：旧实现 startsWith('true') 直接当合法值跳过。
+	const boolish = '{"verdict":"fail","findings":[{"id":"P1-1","detail":true 的问题仍然存在,"suggestion":false 的判断要改,"status":"open"}]}';
+	const fixedBool = JSON.parse(repairBareValues(boolish));
+	assert.equal(fixedBool.findings[0].detail, 'true 的问题仍然存在');
+	assert.equal(fixedBool.findings[0].suggestion, 'false 的判断要改');
+
+	// 合法的数字 / 布尔 / null 仍必须原样放行（不能被包成字符串）。
+	const legal = '{"verdict":"fail","findings":[{"id":"P1-1","a":0,"b":-1,"c":0.5,"d":1e3,"e":true,"f":false,"g":null,"title":"t","status":"open"}]}';
+	const parsedLegal = JSON.parse(repairBareValues(legal)).findings[0];
+	assert.equal(parsedLegal.a, 0);
+	assert.equal(parsedLegal.b, -1);
+	assert.equal(parsedLegal.c, 0.5);
+	assert.equal(parsedLegal.d, 1000);
+	assert.equal(parsedLegal.e, true);
+	assert.equal(parsedLegal.f, false);
+	assert.equal(parsedLegal.g, null);
+
+	// 带围栏的完整报告：修补后排掉 unparsed，结论仍能取出来。
+	const report = `前面是说明\n\`\`\`json\n${numeric}\n\`\`\``;
+	assert.equal(extractJsonBlock(report)?.findings?.[0]?.detail, '3 个调用点均未校验');
+});
+
+test('repairBareValues：数组末项的最后一个字段是裸值时不吞掉右方括号，制表符等控制字符也要转义（第 5 轮 P1-2 / P2-3）', () => {
+	const bare = '{"verdict":"fail","counts":{"P0":0,"P1":1,"P2":0},"findings":[{"id":"P1-1","severity":"P1","status":"open","file":"a.js","line":1,"title":t,"suggestion":补上校验,"detail":第一行\t第二列}]}';
+	const fixed = JSON.parse(repairBareValues(bare));
+	assert.equal(fixed.findings[0].title, 't');
+	assert.equal(fixed.findings[0].suggestion, '补上校验');
+	assert.equal(fixed.findings[0].detail, '第一行\t第二列', '裸值里的原始制表符必须被转义后原样解析回来');
+	const fenced = `${FENCE}json\n${bare}\n${FENCE}`;
+	const parsed = extractJsonBlock(fenced);
+	assert.equal(parsed?.verdict, 'fail');
+	assert.equal(parsed?.findings?.[0]?.detail, '第一行\t第二列');
+
+	// suggestion 作为最后字段、对象后面紧跟 `]` 也一样能收尾。
+	const tail = `{"verdict":"fail","findings":[{"id":"P2-1","severity":"P2","status":"open","title":标题,"detail":说明,"suggestion":改成这样}]}`;
+	const parsedTail = JSON.parse(repairBareValues(tail));
+	assert.equal(parsedTail.findings[0].suggestion, '改成这样');
+});
+
+test('looksLikeReport：findings 存在但不是数组的报告不算有效结论（第 5 轮 P2-7）', () => {
+	assert.equal(looksLikeReport({ verdict: 'pass', findings: 'oops' }), false);
+	assert.equal(looksLikeReport({ verdict: 'pass', findings: null }), false);
+	assert.equal(looksLikeReport({ verdict: 'pass', findings: [] }), true);
+	assert.equal(looksLikeReport({ verdict: 'pass' }), true);
+	const fenced = `${FENCE}json\n{"verdict":"pass","findings":"oops"}\n${FENCE}`;
+	assert.equal(extractJsonBlock(fenced), undefined, '形态损坏的 pass 报告不能被当成干净通过');
+});
+
+test('repairBareValues：裸值正文里的 }] 与成对括号不会被当成对象收尾（第 6 轮 P1-1）', () => {
+	// 嵌套在裸值里的 [{id:1}]：内部的 `}` 后面紧跟 `]`，但那是正文，不是结构收尾。
+	const nested = '{"verdict":"fail","findings":[{"id":"P1-1","severity":"P1","status":"open","file":"a.js","line":1,"title":标题,"detail":遍历 [{id:1}] 未校验,"suggestion":补上校验}]}';
+	const parsedNested = JSON.parse(repairBareValues(nested));
+	assert.equal(parsedNested.findings[0].detail, '遍历 [{id:1}] 未校验');
+	assert.equal(parsedNested.findings[0].suggestion, '补上校验');
+
+	// 带空白、更深嵌套、方括号内嵌花括号，以及后接其它字段的情况。
+	const cases = [
+		['遍历 [{id:1}] 未校验', '补上校验'],
+		['遍历 [ { a: 1 } ] 未校验', '补上校验'],
+		['用 {a} 包起来再说', '改成 f(a)'],
+		['看 [{a:[{b:2}]},{c:3}] 这里', '改用 map'],
+		['只写了一半 [0 也照样修', '补全括号']
+	];
+	for (const [detail, suggestion] of cases) {
+		const raw = `{"verdict":"fail","findings":[{"id":"P1-1","severity":"P1","status":"open","title":标题,"detail":${detail},"suggestion":${suggestion}}]}`;
+		const fixed = JSON.parse(repairBareValues(raw));
+		assert.equal(fixed.findings[0].detail, detail, `detail 必须完整保留：${detail}`);
+		assert.equal(fixed.findings[0].suggestion, suggestion);
+		assert.equal(fixed.findings[0].title, '标题');
+	}
+
+	// 带围栏的完整报告：修补后 extractJsonBlock 必须取到结论，而不是 undefined（unparsed）。
+	const report = `${FENCE}json\n${nested}\n${FENCE}`;
+	const parsed = extractJsonBlock(report);
+	assert.equal(parsed?.verdict, 'fail');
+	assert.equal(parsed?.findings?.[0]?.detail, '遍历 [{id:1}] 未校验');
+});
+
+test('repairBareValues：裸值里有未闭合的 [ 或 { 且是对象最后一个字段时，真实的 } 收尾不能被吞掉（第 7 轮 P1-2）', () => {
+	const details = ['只写了一半 [0 也照样修', '缺少 [ 未闭合', '代码 if (x) { return;', '缺少 { 未闭合', '用 [{a] 包起来'];
+	for (const detail of details) {
+		const raw = `{"verdict":"fail","findings":[{"id":"P1-1","severity":"P1","status":"open","file":"a.js","line":1,"title":标题,"detail":${detail}}]}`;
+		const fixed = JSON.parse(repairBareValues(raw));
+		assert.equal(fixed.findings[0].detail, detail);
+		assert.equal(fixed.findings[0].title, '标题');
+		// 带围栏的报告。
+		const parsed = extractJsonBlock(`${FENCE}json\n${raw}\n${FENCE}`);
+		assert.equal(parsed?.verdict, 'fail');
+		assert.equal(parsed?.findings?.[0]?.detail, detail);
+		// 没有围栏的裸 JSON 走的是另一条修补路径，同样要被救回来。
+		const bare = extractJsonBlock(`总览：共 1 条。\n${raw}\n`);
+		assert.equal(bare?.verdict, 'fail');
+		assert.equal(bare?.findings?.[0]?.detail, detail);
+	}
+});
+
+test('repairBareValues：括号开头的裸值、逗号加引号、成对括号收尾都按完整 token 判定（第 2 轮 P1-2 / P1-3 / P1-4）', () => {
+	// P1-2：首字符就是 [ 或 { 的裸值，没闭合 / 合法前缀后接说明文字，都不能当合法 JSON 放行。
+	const openBracket = ['[0 未校验', '{a: 1 未校验', '[0] 未校验', '{a:1} 未校验', '[0,1'];
+	for (const detail of openBracket) {
+		const raw = `{"verdict":"fail","findings":[{"id":"P1-1","severity":"P1","status":"open","file":"a.js","line":1,"title":标题,"detail":${detail}}]}`;
+		const fixed = JSON.parse(repairBareValues(raw));
+		assert.equal(fixed.findings[0].detail, detail, `detail 必须完整保留：${detail}`);
+		assert.equal(extractJsonBlock(`${FENCE}json\n${raw}\n${FENCE}`)?.findings?.[0]?.detail, detail);
+	}
+	const rawTitle = '{"verdict":"fail","findings":[{"id":"P1-1","severity":"P1","status":"open","file":"a.js","line":1,"title":[修复] 未校验,"detail":"ok"}]}';
+	assert.equal(JSON.parse(repairBareValues(rawTitle)).findings[0].title, '[修复] 未校验');
+
+	// P1-3：裸值里出现「逗号 + 引号」的引文时，不能提前终止候选收集。
+	const quoted = ['遍历"a", "b"两个字段', '遍历“a”, “b”两个字段', '输出 "x", "y" 即可'];
+	for (const text of quoted) {
+		for (const field of ['detail', 'title', 'suggestion']) {
+			const raw = `{"verdict":"fail","findings":[{"id":"P1-1","severity":"P1","status":"open","file":"a.js","line":1,"${field}":${text}}]}`;
+			const fixed = JSON.parse(repairBareValues(raw));
+			assert.equal(fixed.findings[0][field], text, `${field} 必须完整保留：${text}`);
+			assert.equal(extractJsonBlock(`${FENCE}json\n${raw}\n${FENCE}`)?.findings?.[0]?.[field], text);
+		}
+	}
+
+	// P1-4：末尾恰是成对括号（数组 / 对象 / 嵌套）时，不能在内层右括号处静默截断。
+	const paired = ['数组 [{a}]', '数组 {a}', '嵌套 [{a:{b:1}}]', '[[1],[2]] 未校验', '用 {a} 包起来再说'];
+	for (const text of paired) {
+		for (const field of ['detail', 'suggestion']) {
+			const raw = `{"verdict":"fail","findings":[{"id":"P1-1","severity":"P1","status":"open","file":"a.js","line":1,"${field}":${text}}]}`;
+			const fixed = JSON.parse(repairBareValues(raw));
+			assert.equal(fixed.findings[0][field], text, `成对括号必须逐字保留：${text}`);
+			assert.equal(extractJsonBlock(`${FENCE}json\n${raw}\n${FENCE}`)?.findings?.[0]?.[field], text);
+		}
+	}
+});
+
+test('repairBareValues：多个裸字段各含大量逗号加引号候选时不做指数回溯（第 3 轮 P1-5）', () => {
+	// 每个裸字段含 15 处「逗号 + 引号」；四个裸字段分别落在两条 finding 的 title / detail / suggestion 上。
+	// 修复前候选按笛卡尔积展开，这种完整报告会让 extractJsonBlock 同步耗掉数秒到几十秒。
+	const noisy = Array.from({ length: 15 }, (_, i) => `片段"a${i}", "b${i}"文字`).join('；');
+	const raw = `{"verdict":"fail","findings":[{"id":"P1-1","severity":"P1","status":"open","file":"a.js","line":1,"title":${noisy},"detail":${noisy},"suggestion":${noisy}},{"id":"P1-2","severity":"P2","status":"open","file":"b.js","line":2,"title":"ok","detail":${noisy}}]}`;
+	const started = Date.now();
+	const parsed = extractJsonBlock(`${FENCE}json\n${raw}\n${FENCE}`);
+	const elapsed = Date.now() - started;
+	assert.ok(parsed, '应当解析出结论对象');
+	assert.ok(elapsed < 300, `耗时 ${elapsed}ms，应低于 300ms`);
+	const first = parsed.findings[0];
+	assert.equal(first.title, noisy);
+	assert.equal(first.detail, noisy);
+	assert.equal(first.suggestion, noisy);
+	assert.equal(parsed.findings[1].detail, noisy);
+	assert.equal(JSON.parse(repairBareValues(raw)).findings[0].detail, noisy);
+});
+
+test('repairBareValues：超过 240 个成对括号的裸字段仍保留真实收尾（第 3 轮 P2-2）', () => {
+	const detail = `${Array.from({ length: 241 }, (_, i) => `{a:${i}}`).join(',')} 未校验`;
+	const raw = `{"verdict":"fail","findings":[{"id":"P1-1","severity":"P1","status":"open","file":"a.js","line":1,"title":"t","detail":${detail}}]}`;
+	const parsed = extractJsonBlock(`${FENCE}json\n${raw}\n${FENCE}`);
+	assert.ok(parsed, '应当解析出结论对象');
+	assert.equal(parsed.findings[0].detail, detail);
+	assert.equal(JSON.parse(repairBareValues(raw)).findings[0].detail, detail);
+});
+
+test('repairBareValues：241 个「逗号+引号+键名+冒号」正文候选之后，真实收尾仍被保留（第 4 轮 P2-2）', () => {
+	const detail = `${Array.from({ length: 241 }, (_, i) => `x${i}, "k${i}": v`).join('；')} 未校验`;
+	const raw = `{"reviewId":"rg-1","round":1,"verdict":"fail","counts":{"P0":0,"P1":0,"P2":1},"findings":[{"id":"P2-1","severity":"P2","file":"a.js","line":1,"title":"小问题","detail":${detail},"suggestion":"补上校验"}]}`;
+	const parsed = JSON.parse(repairBareValues(raw));
+	assert.equal(parsed.findings[0].detail, detail);
+	assert.equal(parsed.findings[0].suggestion, '补上校验');
+	const viaExtract = extractJsonBlock(`${FENCE}json\n${raw}\n${FENCE}`);
+	assert.ok(viaExtract, '应当解析出结论对象');
+	assert.equal(viaExtract.findings[0].detail, detail);
+});
+
+test('extractJsonBlock：几十个代码围栏共用一份修补预算，畸形报告不会卡住宿主主线程（第 4 轮 P1-6）', () => {
+	const noisy = Array.from({ length: 15 }, (_, i) => `x${i}, "k${i}": v`).join('；');
+	const broken = `{"reviewId":"rg-x","round":1,"verdict":"fail","counts":{"P0":0,"P1":0,"P2":1},"findings":[{"id":"P2-1","severity":"P2","file":"a.js","line":1,"title":${noisy},"detail":${noisy},"suggestion":${noisy}}]}`;
+	let text = '';
+	for (let i = 0; i < 60; i += 1) text += `${FENCE}js\nconst x${i} = 1;\n${FENCE}\n`;
+	text += `${FENCE}json\n${broken}\n${FENCE}\n`;
+	const started = Date.now();
+	const parsed = extractJsonBlock(text);
+	const elapsed = Date.now() - started;
+	assert.equal(parsed, undefined, '这份报告本身残缺，修不好就应当返回 undefined');
+	assert.ok(elapsed < 300, `耗时 ${elapsed}ms，应低于 300ms`);
+});
+
+test('carriedFindings：团队各自编号时，跨文件的同编号旧问题不能被 previous 连带核销（第 4 轮 P1-7）', () => {
+	const previous = [
+		{ id: 'P1-1', severity: 'P1', status: 'open', file: 'a.js', line: 10, title: '空指针未判空' },
+		{ id: 'P1-1', severity: 'P1', status: 'open', file: 'b.js', line: 20, title: '越界未校验' },
+	];
+	const reported = [{ id: 'P1-1', previous: 'P1-1', severity: 'P1', status: 'fixed', file: 'a.js', line: 10, title: '空指针未判空' }];
+	const carried = carriedFindings(previous, reported, 'D:/proj');
+	assert.equal(carried.length, 1, '只核销了 a.js 的 P1-1，b.js 的 P1-1 必须补录');
+	assert.equal(carried[0].file, 'b.js');
+	assert.equal(carried[0].status, 'unverified');
+});
+
+test('carriedFindings：空标题不能当作同一问题；normalizeFindings 空标题回退到 detail（第 5 轮 P2-6）', () => {
+	const previous = [{ id: 'P1-1', severity: 'P1', status: 'open', file: 'a.js', line: 10, title: '', detail: '旧问题的详细描述' }];
+	const reported = [{ id: 'P1-1', previous: 'P1-1', severity: 'P1', status: 'fixed', file: 'a.js', line: 80, title: '', detail: '另一个位置的同类问题' }];
+	const carried = carriedFindings(previous, reported, 'D:/proj');
+	assert.equal(carried.length, 1, '行号相差 70 且标题为空，旧问题不能被当作已核对');
+	assert.equal(carried[0].status, 'unverified');
+	const normalized = normalizeFindings([{ id: 'P1-1', severity: 'P1', file: 'a.js', title: '', detail: '  有内容  ' }]);
+	assert.equal(normalized[0].title, '有内容');
 });
