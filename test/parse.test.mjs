@@ -636,3 +636,18 @@ test('carriedFindings：空标题不能当作同一问题；normalizeFindings �
 	const normalized = normalizeFindings([{ id: 'P1-1', severity: 'P1', file: 'a.js', title: '', detail: '  有内容  ' }]);
 	assert.equal(normalized[0].title, '有内容');
 });
+
+test('repairBareValues：第二遍只补试不配平的候选，不重复消耗已经试过的平衡候选（第 6 轮 P2-2）', () => {
+	// 正文里先出现一个「括号配平、后面像字段分隔」的假收尾（`, "y":`），第一遍会试它并失败；
+	// 随后正文留下未闭合的 `[`，真正的字段收尾只有第二遍（不配平兜底）才能救回。
+	const detail = '调用 foo(x), "y": 1 还有 [ 未闭合';
+	const raw = `{"reviewId":"r1","round":1,"verdict":"fail","counts":{"P0":0,"P1":0,"P2":1},"findings":[{"id":"P2-1","severity":"P2","status":"open","file":"a.js","line":1,"title":"t","detail":${detail},"suggestion":"ok"}]}`;
+	const state = { steps: 0, deadline: Date.now() + 100000 };
+	const out = repairBareValues(raw, state);
+	const parsed = JSON.parse(out);
+	assert.equal(parsed.findings[0].detail, detail, '裸值要逐字保留');
+	assert.equal(state.steps, 2, '假收尾试 1 次即淘汰；第二遍不再重试它，真正的收尾只需第 2 步');
+	const block = extractJsonBlock('总览\n\n```json\n' + raw + '\n```\n');
+	assert.ok(block, '整份报告能被提取');
+	assert.equal(block.findings[0].detail, detail);
+});

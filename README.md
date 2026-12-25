@@ -238,7 +238,19 @@ const activation = await ctx.get('subagents').startActivation({
 
 ## 12. 更新日志（Changelog）
 
-### 0.1.46（当前交付版）
+### 0.1.47（当前交付版）
+
+**第 6 轮独立复审（`rg-6-5bfxc`：verdict pass，P0 0 / P1 0 / P2 3 新增；上轮 P2-4 / P2-5 / P2-6 均 fixed）**
+
+闸门已放行。按「P2 自行取舍」把 3 条不阻断项一并修掉：
+
+- **P2-1**：`lib/domain/findings.js` 里 `normalizeFindings` 的注释还写着「标题要保持空」，与实现（空串/纯空白回退到 detail）相反 → 注释改成与代码一致，避免后来者照注释改回旧行为。
+- **P2-2**：`lib/domain/report.js` 的 `repairKeys` 第二遍无过滤地重试第一遍已试过且失败的平衡候选，重复消耗共享的步数 / 时间预算 → 新增 `tried` 集合，第二遍只补试被 `balancedBody` 跳过的候选。回归：`test/parse.test.mjs`「第二遍只补试不配平的候选」——裸值先含一个形似字段分隔的平衡假收尾（`, "y":`），其后才是不配平的真收尾，实测假收尾试 1 次即淘汰、第 2 步命中真收尾，正文逐字保留。
+- **P2-3**：`lib/engine.js` 团队部分报告不可解析时把 `verdict` 改成 `unparsed`，却没有清 `nonBlockingOnly`，失败记录会同时显示「失败」与「按放行处理」→ 改判 `unparsed` 的两处（团队部分报告、空输出）同步清零，`finalizeRound` 失败分支把 `record.nonBlockingOnly` 统一置 `false`。回归：`test/engine.test.mjs`「团队部分报告不可解析」——3 名审查员中 1 份仅 P2 的 fail 报告 + 2 份非 JSON，断言 `record.verdict === 'unparsed'`、`nonBlockingOnly === false`、闸门不放行，落盘重载后同样如此。
+
+测试：`node --test` **80 / 80 通过**（新增 2 条）；`npm run check` 14 个文件全部通过。
+
+### 0.1.46
 
 **修复：放行后仍有 P2，主 agent 修完再派会被当成「首轮」重置**
 

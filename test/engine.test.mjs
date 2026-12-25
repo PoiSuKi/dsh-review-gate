@@ -475,3 +475,42 @@ after(() => {
 		// ignore
 	}
 });
+
+test('团队部分报告不可解析：整轮记为 unparsed，失败记录不带「按放行处理」标签（第 6 轮 P2-3）', async () => {
+	const sessionId = 'session-team-partial';
+	const { engine, activated, config, resolveReview } = makeHarness(sessionId, () => Promise.resolve({ reasoning: { efforts: [] } }), { manual: true });
+	config.team = true;
+	await engine.handleSession(sessionRequest(sessionId, true));
+	await tick(60);
+	assert.equal(activated.length, 3, '团队模式 + 并发足够（上限 5）应一次派 3 名审查员');
+
+	// 审查员 A：可解析、自述 fail，但只有不阻断的 P2 → 合并阶段本会被折算成「pass 且按放行处理」。
+	resolveReview(0, {
+		reviewId: 'rg-team-partial',
+		round: 1,
+		verdict: 'fail',
+		counts: { P0: 0, P1: 0, P2: 1 },
+		findings: [{ id: 'P2-1', severity: 'P2', status: 'open', file: 'a.js', line: 1, title: '建议项', detail: 'd', suggestion: 's' }],
+	});
+	// 审查员 B、C：没给出可解析的结论 → 整轮按不可解析处理、不放行。
+	resolveReview(1, 'not a report at all');
+	resolveReview(2, 'not a report at all');
+	await tick(120);
+
+	let gate = engine.stateFor(sessionId).gates.find((row) => row.rootSessionId === sessionId);
+	assert.ok(gate, '应能读到闸门状态');
+	const record = gate.records[gate.records.length - 1];
+	assert.ok(record, '应有一条失败记录');
+	assert.equal(record.verdict, 'unparsed', '团队部分报告不可解析时整轮结论是 unparsed');
+	assert.equal(record.nonBlockingOnly, false, '失败记录不能带「按放行处理」标签');
+	assert.notEqual(gate.phase, 'passed', '部分报告不可解析不得放行');
+
+	// 落盘后重载也一样：历史记录里的标签不能复活。
+	engine.dispose();
+	const state = JSON.parse(readFileSync(join(DATA_DIR, 'state.json'), 'utf8'));
+	const saved = state.gates.find((row) => row.rootSessionId === sessionId);
+	assert.ok(saved);
+	const savedRecord = saved.records[saved.records.length - 1];
+	assert.equal(savedRecord.verdict, 'unparsed');
+	assert.equal(savedRecord.nonBlockingOnly, false);
+});

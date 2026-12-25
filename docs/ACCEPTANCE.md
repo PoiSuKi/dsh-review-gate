@@ -203,3 +203,12 @@
 | 全局 `enabled` 仍是最外层门禁 | `onAgentStatus` 先检查 `prefs.enabled` 再检查 `sessionReview`；`handleRun` 在会话未开启时返回 409 并在浮层 `notice` 显示中文原因 | 全局关 → 即使会话开着也不审；会话关 → 点「立即审查」得到 409 提示 |
 | 手动触发的门禁 | `handleRun`：`if (!sessionReview.has(rootSessionId)) return Response.json({ ok:false, error:'本会话尚未开启审查…' }, { status:409 })` | 新会话直接点「立即审查」→ 提示先打开「本会话开启审查」 |
 | 浮层与设置页的可见性 | `stateFor` 返回顶层 `session` 与每个 gate 的 `sessionEnabled`；`client.js` `GateCard` 显示 `sessionOffHint` | 关闭会话审查后，设置页对应卡片出现「本会话未开启审查」提示 |
+
+## 0.1.47：第 6 轮独立复审（`rg-6-5bfxc`，verdict pass）后的 3 条 P2
+
+| 行为 | 代码位置 | 可验证方式 |
+| --- | --- | --- |
+| 标题回退的注释与实现一致 | `lib/domain/findings.js` `normalizeFindings`（title 为空串或纯空白时回退到 detail） | 读第 40 行注释；`test/parse.test.mjs`「空标题不能当作同一问题」断言 title 回退为 detail |
+| 裸值修补第二遍不重试已试过的平衡候选 | `lib/domain/report.js` `repairKeys`：`const tried = new Set()`，第一遍 `tried.add(end)`，第二遍 `if (tried.has(end)) continue;` | `test/parse.test.mjs`「第二遍只补试不配平的候选」：假收尾只试 1 次、总步数 2、detail 逐字保留 |
+| 团队部分报告不可解析时失败记录不带放行标签 | `lib/engine.js` 改判 `unparsed` 的团队部分报告 / 空输出两处 `nonBlockingOnly = false`；`finalizeRound` 失败分支 `record.nonBlockingOnly = false` | `test/engine.test.mjs`「团队部分报告不可解析」：1 份仅 P2 的 fail + 2 份非 JSON → `record.verdict === 'unparsed'`、`nonBlockingOnly === false`、不放行，落盘重载后一致 |
+| 全量回归 | `node --check` 14 个文件；`node --test` 六个测试文件 | `npm run check` 退出码 0；`node --test` **80 / 80** |
